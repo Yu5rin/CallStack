@@ -314,11 +314,14 @@ export function createUpdater(deps: UpdaterDeps) {
       });
       committing = true;
       ensure();
-      // 「保存しない」の破棄は、ここまで来てから（失敗したときに編集を続けられるように）
-      if (discard) await deps.discardEdits();
       await deps.flush();
       await handoff.go();
       exiting = true;
+      // 「保存しない」の破棄は、入れ替えが決まってから（それまでに失敗したら編集を続けられるように）。
+      // 画面の自動保存は終了まで止まったまま。破棄できなくても終了は続ける
+      if (discard) {
+        await deps.discardEdits().catch((err) => log(`編集の破棄を確かめられません: ${(err as Error).message}`));
+      }
       log('適用する役に引き継いで終了する');
       // 画面へ応答を返してから終了する
       setTimeout(() => deps.quit(), 100);

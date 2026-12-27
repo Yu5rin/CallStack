@@ -4,6 +4,7 @@ import {
   FILE_LIST_NAME, IN_PROGRESS_MARKER_NAME, LEGACY_STAGING_DIR_NAME, WORK_DIR_NAME,
   fullPath, readFileList, type FileList,
 } from './fileList.ts';
+import { resolveMarker } from './marker.ts';
 import { applySwap, commitSwap, rollbackSwap, type SwapOptions } from './swap.ts';
 import type { LockHandle } from './lock.ts';
 import {
@@ -188,6 +189,13 @@ async function inspect(t: Target, deps: ApplierDeps): Promise<{ oldList: FileLis
   for (const f of newList.files) {
     const st = await deps.fs.promises.stat(fullPath(t.stagingDir, f.path)).catch(() => null);
     if (!st || st.size !== f.size) throw new Error(`新しい版のファイルが欠けています: ${f.path}`);
+  }
+  if (t.legacy) {
+    // 旧版（2.13.0）は目印の後始末をしないので、ここで済んでいるものは消す（自動更新が失敗し続けないように）
+    await resolveMarker({
+      fs: deps.fs, installDir: t.installDir, exeName: deps.exeName, log: deps.log,
+      versionOk: (version, from, to) => version === from || version === to || version === t.to,
+    });
   }
   if (await pathExists(deps.fs, path.join(t.installDir, IN_PROGRESS_MARKER_NAME))) {
     throw new Error('前の更新が途中で止まった目印が残っています');

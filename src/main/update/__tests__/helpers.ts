@@ -72,3 +72,13 @@ export function faultyFs(fail: (op: string, target: string) => boolean, code = '
   }
   return { promises: wrapped, createReadStream: fs.createReadStream, createWriteStream: fs.createWriteStream } as unknown as UpdateFs;
 }
+
+/** 条件に最初に当たったときだけ true（巻き戻しの操作は通す）。 */
+export function once(match: (op: string, target: string) => boolean): (op: string, target: string) => boolean {
+  let done = false;
+  return (op, target) => {
+    if (done || !match(op, target)) return false;
+    done = true;
+    return true;
+  };
+}

@@ -9,7 +9,7 @@ import { acquireLock, probeSwapLock } from '../lock.ts';
 import { startHandoff } from '../handoff.ts';
 import { makePipePath, type ApplyV2Args } from '../protocol.ts';
 import type { UpdateFs } from '../updateFs.ts';
-import { EXE, NEW_FILES, OLD_FILES, USER_FILES, faultyFs, makeDist, snapshot, tempDir, write } from './helpers.ts';
+import { EXE, NEW_FILES, OLD_FILES, USER_FILES, faultyFs, makeDist, once, snapshot, tempDir, write } from './helpers.ts';
 
 const realFs = fs as unknown as UpdateFs;
 const OLD_PID = 4242;
@@ -131,7 +131,8 @@ test('確認で断るときは ready を返さない', async (t) => {
 
 /** 本体が終わった後の失敗。どれも旧版を1回だけ起動する。 */
 const failures: Array<[string, (s: Awaited<ReturnType<typeof setup>>) => ApplierDeps]> = [
-  ['複写の失敗', (s) => ({ ...s.deps, fs: faultyFs((op, target) => op === 'copyFile' && target.endsWith(EXE)) })],
+  ['準備の失敗', (s) => ({ ...s.deps, fs: faultyFs((op, target) => op === 'copyFile' && target.endsWith(EXE)) })],
+  ['差し替えの失敗', (s) => ({ ...s.deps, fs: faultyFs(once((op, target) => op === 'rename' && target === path.join(s.installDir, EXE))) })],
   ['使用中', (s) => ({ ...s.deps, fs: faultyFs((op, target) => op === 'open' && target.endsWith('same.txt'), 'EBUSY') })],
   ['新しい版を起動できない', (s) => ({
     ...s.deps,
@@ -204,4 +205,26 @@ test('旧版の引数: 失敗したら、relaunch のときだけ旧版を起動
     assert.deepEqual(s.state.spawned, relaunch ? [[]] : []);
     assert.equal(s.state.notified.length, relaunch ? 1 : 0);
   }
+});
+
+test('旧版の引数: 済んだ目印・そろっている途中の目印は消して進め、そろっていなければ止める', async (t) => {
+  for (const marker of ['{"state":"restored"}', '{"state":"done"}']) {
+    const s = await legacy(t, true);
+    write(s.installDir, { 'callstack-update.inprogress.json': marker });
+    assert.equal(await createLegacyApplier(s.args, s.deps).run(), 0);
+    assert.equal(s.exe(), 'exe 1.1.0');
+  }
+  const whole = await legacy(t, true);
+  // 1.0.0 の一覧がそろっている状態（利用者のファイルは一覧に入れない）
+  const clean = path.join(whole.root, 'clean');
+  await makeDist(clean, '1.0.0', OLD_FILES);
+  fs.copyFileSync(path.join(clean, 'callstack-files.json'), path.join(whole.installDir, 'callstack-files.json'));
+  write(whole.installDir, { 'callstack-update.inprogress.json': '{"from":"","to":"1.0.0"}' });
+  assert.equal(await createLegacyApplier(whole.args, whole.deps).run(), 0);
+  assert.equal(whole.exe(), 'exe 1.1.0');
+
+  const broken = await legacy(t, true);
+  write(broken.installDir, { 'callstack-update.inprogress.json': '{"from":"1.0.0","to":"1.1.0"}' });
+  assert.equal(await createLegacyApplier(broken.args, broken.deps).run(), 1);
+  assert.equal(broken.exe(), 'exe 1.0.0');
 });

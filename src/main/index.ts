@@ -125,6 +125,23 @@ let finalizingCount = 0;
 /** アプリ終了フロー中フラグ */
 let shuttingDown = false;
 
+/**
+ * 録音を止めたが、まだ保存（finalize）が始まっていないもの（最後の断片の送信中）。
+ * finalize が来なければ 30 秒で外す。
+ */
+const pendingStops: NodeJS.Timeout[] = [];
+function recordingStopped(): void {
+  const timer = setTimeout(() => {
+    const i = pendingStops.indexOf(timer);
+    if (i >= 0) pendingStops.splice(i, 1);
+  }, 30_000);
+  pendingStops.push(timer);
+}
+function stopSettled(): void {
+  const timer = pendingStops.shift();
+  if (timer) clearTimeout(timer);
+}
+
 /** 進行中の、モデルなどのダウンロードと音声の取り込み（終わるまで更新しない） */
 let downloadCount = 0;
 let importingCount = 0;
@@ -136,7 +153,7 @@ const updater = createUpdater({
   gate: () => gateReason({
     activeCall: !!getActive(),
     recording: lastRecordingState.recording,
-    finalizing: finalizingCount > 0,
+    finalizing: finalizingCount > 0 || pendingStops.length > 0,
     transcriptionBusy: transcriptionQueueLength() > 0,
     modelDownload: downloadCount > 0,
     live: liveSession !== null,
@@ -148,7 +165,7 @@ const updater = createUpdater({
     const done = (): void => { clearTimeout(timer); resolve(); };
     const timer = setTimeout(() => {
       ipcMain.off('update:discarded', done);
-      reject(new Error('画面の応答がないため、更新を中止しました'));
+      reject(new Error('画面の応答がありません'));
     }, 3000);
     ipcMain.once('update:discarded', done);
     broadcast('app-event', { type: 'update:discard' });
@@ -1121,6 +1138,7 @@ function setupIpc(): void {
     const s = store.getSettings();
     logInfo('recorder', `finalize start ${callId}`);
     finalizingCount += 1;
+    stopSettled();
     updatePowerBlocker();
     let r: recording.FinalizeResult | null;
     try {
@@ -1165,6 +1183,7 @@ function setupIpc(): void {
   });
 
   ipcMain.handle('recording:abort', async (_e, callId: string) => {
+    stopSettled();
     await recording.abort(callId);
     return true;
   });
@@ -1204,6 +1223,7 @@ function setupIpc(): void {
 
   // 録音サービスウィンドウが録音状態（録音中/一時停止）を報告 → 全ウィンドウへ配信
   ipcMain.handle('recording:report-state', (_e, recording: boolean, paused: boolean) => {
+    if (lastRecordingState.recording && !recording) recordingStopped();
     lastRecordingState = { recording, paused };
     broadcast('app-event', { type: 'recording:state', recording, paused });
     return true;

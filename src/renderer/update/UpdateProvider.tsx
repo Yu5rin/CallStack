@@ -109,8 +109,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateNow = () => {
-    if (hasUnsaved()) setDialog({ kind: 'unsaved' });
-    else void install(false);
+    if (hasUnsaved()) {
+      // 尋ねている間に自動保存が働くと、「保存しない」を選べなくなる
+      suspendAutosave();
+      setDialog({ kind: 'unsaved' });
+    } else void install(false);
   };
 
   const saveAndUpdate = async () => {
@@ -136,6 +139,10 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     [checkForUpdates, available, dialog],
   );
   const close = () => setDialog(null);
+  const cancelUnsaved = () => {
+    resumeAutosave();
+    setDialog(null);
+  };
   const percent = progress?.total ? Math.min(100, Math.round((progress.received / progress.total) * 100)) : null;
   const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
 
@@ -172,12 +179,12 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       )}
 
       {dialog?.kind === 'unsaved' && (
-        <UpdateModal key="unsaved" title="保存していない変更があります" onClose={close}>
+        <UpdateModal key="unsaved" title="保存していない変更があります" onClose={cancelUnsaved}>
           <p className="text-sm text-ink">更新すると CallStack が再起動します。変更を保存しますか？</p>
           <div className="mt-5 flex flex-wrap justify-end gap-2">
             <button onClick={() => void saveAndUpdate()} className={primaryButton}>保存して更新</button>
             <button onClick={() => void install(true)} className={secondaryButton}>保存しない</button>
-            <button onClick={close} className={secondaryButton}>キャンセル</button>
+            <button onClick={cancelUnsaved} className={secondaryButton}>キャンセル</button>
           </div>
         </UpdateModal>
       )}

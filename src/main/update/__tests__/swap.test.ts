@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { applySwap, commitSwap, type SwapOptions } from '../swap.ts';
-import { IN_PROGRESS_MARKER_NAME, readFileList } from '../fileList.ts';
+import { applySwap, commitSwap, rollbackSwap, type SwapOptions } from '../swap.ts';
+import { IN_PROGRESS_MARKER_NAME, SWAP_GUIDE_NAME, readFileList } from '../fileList.ts';
 import { cleanupAfterUpdate } from '../cleanup.ts';
 import type { UpdateFs } from '../updateFs.ts';
-import { EXE, NEW_FILES, OLD_FILES, USER_FILES, faultyFs, makeDist, snapshot, tempDir, write } from './helpers.ts';
+import { EXE, NEW_FILES, OLD_FILES, USER_FILES, faultyFs, makeDist, once, snapshot, tempDir, write } from './helpers.ts';
 import type { TestContext } from 'node:test';
 
 const realFs = fs as unknown as UpdateFs;
@@ -82,8 +82,12 @@ for (const useOldList of [true, false]) {
 
 test('戻せないときは目印と退避を残し、後始末でも消さない', async (t) => {
   const s = await setup(t);
+  const failExe = once((op, target) => op === 'rename' && target === path.join(s.installDir, EXE));
+  let sameRenames = 0;
   const broken = faultyFs((op, target) =>
-    (op === 'copyFile' && target.endsWith(EXE)) || (op === 'rename' && target === path.join(s.installDir, 'same.txt')));
+    failExe(op, target)
+    // 差し替えの後の「退避から戻す」を失敗させる
+    || (op === 'rename' && target === path.join(s.installDir, 'same.txt') && ++sameRenames > 1));
   const r = await applySwap({ ...s.options, fs: broken });
   assert.equal(r.ok, false);
   assert.equal(!r.ok && r.restored, false);
@@ -108,7 +112,8 @@ test('目印や退避を消せなくても、入れ替えは成功・復元は�
   assert.equal(await cleanup(s.installDir, '1.1.0'), null);
 
   const f = await setup(t);
-  const fail = faultyFs((op, target) => (op === 'copyFile' && target.endsWith(EXE))
+  const failOnce = once((op, target) => op === 'rename' && target === path.join(f.installDir, EXE));
+  const fail = faultyFs((op, target) => failOnce(op, target)
     || ((op === 'unlink' || op === 'rmdir') && target.includes('.callstack-old-'))
     || (op === 'unlink' && target.endsWith(IN_PROGRESS_MARKER_NAME)));
   const back = await applySwap({ ...f.options, fs: fail });
@@ -127,4 +132,79 @@ test('同じ名前のフォルダーがある・data を含む・目印がある
   assert.deepEqual(snapshot(d.installDir), d.before);
   write(d.installDir, { [IN_PROGRESS_MARKER_NAME]: '{}' });
   assert.equal((await applySwap(d.options)).ok, false);
+});
+
+test('差し替えのどの rename で打ち切っても、欠けるファイルは1つまでで、退避と現物で旧版がそろう', async (t) => {
+  for (const useOldList of [true, false]) {
+    for (let n = 1; ; n++) {
+      const s = await setup(t, useOldList);
+      let count = 0;
+      let cut: { install: Record<string, string> } | null = null;
+      // n 回目の rename の直前の状態を撮る（そこでプロセスが落ちたのと同じ）
+      const fsAt = faultyFs((op) => {
+        if (op === 'rename' && ++count === n) cut = { install: snapshot(s.installDir) };
+        return false;
+      });
+      const r = await applySwap({ ...s.options, fs: fsAt });
+      assert.ok(r.ok);
+      if (!cut) {
+        assert.ok(n > 8);
+        break;
+      }
+      const state = (cut as { install: Record<string, string> }).install;
+      const backup = Object.fromEntries(Object.entries(state)
+        .filter(([k]) => k.startsWith('.callstack-old-'))
+        .map(([k, v]) => [k.slice(k.indexOf('/') + 1), v]));
+      // 旧版にあって新しい版にも残るファイルが、本番の場所に無い数
+      const stays = Object.keys(OLD_FILES).filter((k) => k in NEW_FILES);
+      assert.ok(stays.filter((k) => !(k in state)).length <= 1, `${n} 回目`);
+      // 退避に無くなった旧版のみのファイルは、新しいファイルがそろってから動かす
+      for (const [k, v] of Object.entries(OLD_FILES)) assert.ok(state[k] === v || backup[k] === v, `${n} 回目 ${k}`);
+      if (!('resources/old-only/gone.dll' in state)) {
+        for (const k of Object.keys(NEW_FILES).filter((f) => f !== EXE)) assert.equal(state[k], NEW_FILES[k as keyof typeof NEW_FILES]);
+      }
+      assert.ok(state[SWAP_GUIDE_NAME]);
+      for (const [k, v] of Object.entries(USER_FILES)) assert.equal(state[k], v);
+      assert.ok(!fs.existsSync(path.join(s.installDir, '.callstack-update-work')));
+    }
+  }
+});
+
+test('準備で失敗したら、インストール先には触れない', async (t) => {
+  for (const code of ['ENOSPC', 'EBUSY']) {
+    const s = await setup(t);
+    const r = await applySwap({ ...s.options, fs: faultyFs((op, target) => op === 'copyFile' && target.endsWith('new.pak'), code) });
+    assert.equal(!r.ok && r.restored, true);
+    assert.deepEqual(snapshot(s.installDir), s.before);
+  }
+});
+
+test('巻き戻しのどの操作の直前で打ち切っても、欠けるファイルは1つまでで、退避と現物で旧版がそろう', async (t) => {
+  const stays = Object.keys(OLD_FILES).filter((k) => k in NEW_FILES);
+  for (const useOldList of [true, false]) {
+    for (let n = 1; ; n++) {
+      const s = await setup(t, useOldList);
+      const r = await applySwap(s.options);
+      assert.ok(r.ok);
+      let count = 0;
+      let cut: Record<string, string> | null = null;
+      // n 回目の unlink / rename の直前の状態を撮る（そこでプロセスが落ちたのと同じ）
+      const fsAt = faultyFs((op) => {
+        if ((op === 'unlink' || op === 'rename') && ++count === n) cut = snapshot(s.installDir);
+        return false;
+      });
+      assert.equal((await rollbackSwap({ ...s.options, fs: fsAt }, r.state)).restored, true);
+      assert.deepEqual(snapshot(s.installDir), s.before);
+      if (!cut) {
+        assert.ok(n > 8);
+        break;
+      }
+      const state = cut as Record<string, string>;
+      const backup = Object.fromEntries(Object.entries(state)
+        .filter(([k]) => k.startsWith('.callstack-old-'))
+        .map(([k, v]) => [k.slice(k.indexOf('/') + 1), v]));
+      assert.ok(stays.filter((k) => !(k in state)).length <= 1, `${n} 回目`);
+      for (const [k, v] of Object.entries(OLD_FILES)) assert.ok(state[k] === v || backup[k] === v, `${n} 回目 ${k}`);
+    }
+  }
 });

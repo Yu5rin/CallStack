@@ -13,6 +13,8 @@ export const WORK_DIR_NAME = '.callstack-update-work';
 export const LEGACY_STAGING_DIR_NAME = '.callstack-update-staging';
 export const BACKUP_DIR_PREFIX = '.callstack-old-';
 export const IN_PROGRESS_MARKER_NAME = 'callstack-update.inprogress.json';
+/** 差し替えの間だけ exe の横に置く説明（途中で止まると起動できないことがあるため） */
+export const SWAP_GUIDE_NAME = 'CallStackの更新が途中で止まったときは.txt';
 
 export interface FileEntry {
   /** `/` 区切りの相対パス */
@@ -30,7 +32,7 @@ export interface FileList {
 
 const RESERVED_TOP = new Set([
   PORTABLE_DATA_DIR_NAME, WORK_DIR_NAME, LEGACY_STAGING_DIR_NAME, COMPLETION_MARKER_FILE_NAME,
-  IN_PROGRESS_MARKER_NAME, POLICY_FILE_NAME, FILE_LIST_NAME,
+  IN_PROGRESS_MARKER_NAME, SWAP_GUIDE_NAME, POLICY_FILE_NAME, FILE_LIST_NAME,
 ].map((n) => n.toLowerCase()));
 
 /** 一覧に載せてはいけない相対パスか（外へ出る・利用者のもの・更新が使う名前）。 */

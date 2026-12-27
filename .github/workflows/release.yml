@@ -113,6 +113,30 @@ jobs:
             Write-Error "callstack-files.json version '$($list.version)' does not match $version."
             exit 1
           }
+          # ZIP の中身が一覧とすべて一致し、一覧に無いファイルが無いこと（合わないと利用者の側で更新が中止される）
+          $expected = @{}
+          foreach ($f in $list.files) { $expected[$f.path] = $f }
+          $root = (Get-Item -LiteralPath $extract).FullName.TrimEnd('\')
+          $seen = 0
+          foreach ($file in Get-ChildItem -LiteralPath $extract -Recurse -File -Force) {
+            $rel = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
+            if ($rel -ceq 'callstack-files.json') { continue }
+            $entry = $expected[$rel]
+            if ($null -eq $entry) {
+              Write-Error "$rel is not in callstack-files.json."
+              exit 1
+            }
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            if ($file.Length -ne $entry.size -or $hash -cne $entry.sha256) {
+              Write-Error "$rel does not match callstack-files.json."
+              exit 1
+            }
+            $seen++
+          }
+          if ($seen -ne @($list.files).Count) {
+            Write-Error "callstack-files.json lists files that are missing from the ZIP."
+            exit 1
+          }
           $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:ZIP_PATH).Hash.ToLowerInvariant()
           $name = Split-Path -Leaf $env:ZIP_PATH
           if ((Get-Content -LiteralPath $env:SHA_PATH -Raw).Trim() -cne "$sha  $name") {

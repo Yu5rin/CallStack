@@ -2,9 +2,9 @@ import path from 'node:path';
 import * as updateLeftoverPolicy from '../updateLeftoverPolicy.ts';
 import { planCarryOver, USER_PLACED_RESOURCE_DIRS } from '../updateCarryOver.ts';
 import {
-  BACKUP_DIR_PREFIX, IN_PROGRESS_MARKER_NAME, LEGACY_STAGING_DIR_NAME, WORK_DIR_NAME,
-  findMismatch, fullPath, listTree, readFileList,
+  BACKUP_DIR_PREFIX, LEGACY_STAGING_DIR_NAME, SWAP_GUIDE_NAME, WORK_DIR_NAME,
 } from './fileList.ts';
+import { KEEP_FILE, resolveMarker } from './marker.ts';
 import { BACKUP_README_NAME, isNewBackupName } from './swap.ts';
 import { errText, pathExists, sleepMs, type UpdateFs } from './updateFs.ts';
 
@@ -20,41 +20,20 @@ export interface CleanupOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-/** このファイルがあるフォルダーは消さない */
-const KEEP_FILE = 'callstack-keep';
-
 /**
  * 戻り値: 途中で止まった更新が残っていれば、利用者に知らせる文。無ければ null。
  */
 export async function cleanupAfterUpdate(o: CleanupOptions): Promise<string | null> {
   const { fs, installDir, log } = o;
-  const marker = path.join(installDir, IN_PROGRESS_MARKER_NAME);
-  let resolvedByHand = false;
-
-  if (await pathExists(fs, marker)) {
-    let state: string | undefined;
-    let backupName = '';
-    try {
-      const m = JSON.parse(await fs.promises.readFile(marker, 'utf-8')) as { state?: string; backupDir?: string };
-      state = m.state;
-      backupName = m.backupDir ? path.basename(m.backupDir) : '';
-    } catch { /* 書きかけ。途中として扱う */ }
-    if (state !== 'done' && state !== 'restored') {
-      let consistent = false;
-      try {
-        const list = await readFileList(fs, installDir, o.exeName);
-        consistent = list.version === o.appVersion && (await findMismatch(fs, installDir, list)) === null;
-      } catch { /* 合わない扱い */ }
-      if (!consistent) {
-        const where = backupName ? path.join(installDir, backupName) : installDir;
-        log(`更新が途中で止まった目印があり、ファイルがそろっていません: ${where}`);
-        return `前の更新が途中で止まっています。CallStack を終了し、次の場所の「${BACKUP_README_NAME}」に従って直してください。\n${where}`;
-      }
-      log('途中の目印がありますが、ファイルはそろっているため、直したものとして扱います');
-      resolvedByHand = true;
-    }
-    await fs.promises.unlink(marker).catch((err) => log(`目印を消せませんでした: ${errText(err)}`));
+  const found = await resolveMarker({
+    fs, installDir, exeName: o.exeName, log, versionOk: (version) => version === o.appVersion,
+  });
+  if (found.state === 'broken') {
+    log(`更新が途中で止まった目印があり、ファイルがそろっていません: ${found.where}`);
+    return `前の更新が途中で止まっています。CallStack を終了し、次の場所の「${BACKUP_README_NAME}」に従って直してください。\n${found.where}`;
   }
+  // 目印が無ければ、差し替えの説明の残りも要らない
+  await fs.promises.unlink(path.join(installDir, SWAP_GUIDE_NAME)).catch(() => {});
 
   const sleep = o.sleep ?? sleepMs;
   /** 適用する役が終わり切っていないことがあるので、数回やり直す。だめなら次回。 */
@@ -96,18 +75,6 @@ export async function cleanupAfterUpdate(o: CleanupOptions): Promise<string | nu
       continue;
     }
     if (await pathExists(fs, path.join(dir, KEEP_FILE))) continue;
-    if (resolvedByHand) {
-      // 元の場所に無いファイルが退避に残っていたら、利用者のものかもしれないので消さない
-      let orphan = false;
-      for (const rel of await listTree(fs, dir).catch(() => [] as string[])) {
-        if (rel !== BACKUP_README_NAME && !(await pathExists(fs, fullPath(installDir, rel)))) orphan = true;
-      }
-      if (orphan) {
-        await fs.promises.writeFile(path.join(dir, KEEP_FILE), '', 'utf-8').catch(() => {});
-        log(`元の場所に無いファイルがあるため残します: ${dir}`);
-        continue;
-      }
-    }
     await remove(dir);
   }
 

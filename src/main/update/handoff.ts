@@ -79,7 +79,7 @@ export async function startHandoff(options: {
       server.once('error', reject);
       server.listen(options.pipePath, () => { server.on('error', fail); resolve(); });
     });
-    const ready = expect('ready', options.readyTimeoutMs ?? 60_000);
+    const ready = expect('ready', options.readyTimeoutMs ?? 180_000);
     // spawn が例外を投げても、待ちが宙に浮かないようにする
     try {
       child = options.spawn();

@@ -15,7 +15,9 @@ import { useToast } from '../components/Toast';
 import { toUserMessage } from '../utils/errorMessage';
 import { Switch } from '../components/settings/Switch';
 import { CheckOnStartupRow, CurrentVersionRow, UpdateActionsRow, UpdateSourceRow } from '../update/UpdateSettings';
-import { bumpEditVersion, registerUnsaved, type UnsavedEntry } from '../utils/unsavedEdits';
+import {
+  bumpEditVersion, isAutosaveSuspended, onAutosaveResume, registerUnsaved, type UnsavedEntry,
+} from '../utils/unsavedEdits';
 import { Segmented } from '../components/settings/Segmented';
 import { SettingsRow } from '../components/settings/SettingsRow';
 import { rowMatches, RowMeta } from '../components/settings/searchUtils';
@@ -858,10 +860,20 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
     setDraft(next);
     bumpEditVersion();
     clearSaveTimer();
-    saveTimer.current = window.setTimeout(() => {
-      saveTimer.current = null;
-      persist(next).catch(() => {});
+    const timer = window.setTimeout(() => {
+      // 更新の確認中は保存を待つ（「保存しない」で捨てられるように）。待つ間も未保存として数える
+      const fire = () => {
+        if (saveTimer.current !== timer) return;
+        if (isAutosaveSuspended()) {
+          const off = onAutosaveResume(() => { off(); fire(); });
+          return;
+        }
+        saveTimer.current = null;
+        persist(next).catch(() => {});
+      };
+      fire();
     }, 200);
+    saveTimer.current = timer;
   };
 
   /** 確認先は確定したときにだけ保存する。誤りならメインが断るので、画面の値も変えない */

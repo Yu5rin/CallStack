@@ -3,13 +3,17 @@ import { randomBytes } from 'node:crypto';
 import { COMPLETION_MARKER_FILE_NAME } from '../updateLeftoverPolicy.ts';
 import { PORTABLE_DATA_DIR_NAME } from '../dataLocation.ts';
 import {
-  BACKUP_DIR_PREFIX, FILE_LIST_NAME, IN_PROGRESS_MARKER_NAME, fullPath, type FileList,
+  BACKUP_DIR_PREFIX, FILE_LIST_NAME, IN_PROGRESS_MARKER_NAME, SWAP_GUIDE_NAME, WORK_DIR_NAME, fullPath,
+  type FileList,
 } from './fileList.ts';
 import { errCode, errText, pathExists, sha256File, sleepMs, type UpdateFs } from './updateFs.ts';
 
 /**
- * 入れ替えの本体。インストール先の「一覧にあるファイル」だけを退避フォルダーへ移し、新しいファイルを複写する。
- * どの段階で失敗しても、退避から全部戻す。electron に依存しない。
+ * 入れ替えの本体。インストール先の「一覧にあるファイル」だけを扱う。2段階で行う。
+ *   準備  : 新しいファイルを作業フォルダーの place へ複写して照合する（インストール先の既存ファイルには触れない）
+ *   差し替え: ファイルごとに「旧→退避」「place→本番」を続けて行う。複写しないので短く、途中で落ちても
+ *             同時に欠けるファイルは1つまで
+ * どの段階で失敗しても、元の版に戻す。electron に依存しない。
  */
 
 export const BACKUP_README_NAME = '更新が途中で止まったときは.txt';
@@ -22,6 +26,9 @@ const BACKUP_README = [
   '記録・録音・設定は data フォルダーにあり、更新では動かしません。',
   '',
 ].join('\r\n');
+
+/** 差し替える前の新しいファイルを置く場所（作業フォルダーの中） */
+export const PLACE_DIR_NAME = 'place';
 
 export interface SwapOptions {
   fs: UpdateFs;
@@ -49,6 +56,8 @@ export interface SwapState {
   placed: string[];
   /** 新しく作ったフォルダー（相対パス） */
   createdDirs: string[];
+  /** 触った順（相対パス、重複なし）。巻き戻しはこの逆順 */
+  order: string[];
 }
 
 export type SwapResult =
@@ -102,6 +111,63 @@ function markerText(o: SwapOptions, backupDir: string, state?: 'done' | 'restore
   return JSON.stringify({
     format: 1, from: o.from, to: o.to, backupDir, startedAt: (o.now?.() ?? new Date()).toISOString(), state,
   });
+}
+
+/** exe の横の説明。書けなくても入れ替えは続ける。 */
+async function writeGuide(o: SwapOptions, backupDir: string): Promise<void> {
+  const text = [
+    'CallStack の更新の入れ替えが途中で止まった場合は、次のどちらかで直してください。CallStack を終了してから行います。',
+    '',
+    `  1. フォルダー「${path.basename(backupDir)}」の中身（説明の txt を除く）を、このフォルダーの同じ場所へ戻す`,
+    '  2. 新しい版の ZIP を、このフォルダーへ上書きで展開する（data フォルダーは消さない・上書きしない）',
+    '',
+    '直ったら、このファイルは消してかまいません。記録・録音・設定は data フォルダーにあり、更新では動かしません。',
+    '',
+  ].join('\r\n');
+  await o.fs.promises.writeFile(path.join(o.installDir, SWAP_GUIDE_NAME), `\uFEFF${text}`, 'utf-8')
+    .catch((err) => o.log(`説明を書けませんでした: ${errText(err)}`));
+}
+
+/** 説明は消せなくてもよい。 */
+async function removeGuide(o: SwapOptions): Promise<void> {
+  await o.fs.promises.unlink(path.join(o.installDir, SWAP_GUIDE_NAME)).catch((err) => {
+    if (errCode(err) !== 'ENOENT') o.log(`説明を消せませんでした: ${errText(err)}`);
+  });
+}
+
+const placeDirOf = (o: SwapOptions): string => path.join(o.installDir, WORK_DIR_NAME, PLACE_DIR_NAME);
+
+/** place を消す。作業フォルダーは空のときだけ消す（中の new は残す）。 */
+async function removePlace(o: SwapOptions): Promise<void> {
+  await o.fs.promises.rm(placeDirOf(o), { recursive: true, force: true })
+    .catch((err) => o.log(`準備のフォルダーを消せませんでした: ${errText(err)}`));
+  await o.fs.promises.rmdir(path.join(o.installDir, WORK_DIR_NAME)).catch(() => {});
+}
+
+/** 新しいファイルを place へ複写し、ディスクへ書き切ってから照合する。 */
+async function prepare(o: SwapOptions): Promise<void> {
+  const { fs, newDir } = o;
+  const place = placeDirOf(o);
+  await fs.promises.rm(place, { recursive: true, force: true });
+  const listSource = path.join(newDir, FILE_LIST_NAME);
+  const list = {
+    path: FILE_LIST_NAME,
+    size: (await fs.promises.stat(listSource)).size,
+    sha256: await sha256File(fs, listSource),
+  };
+  for (const f of [...o.newList.files, list]) {
+    const to = fullPath(place, f.path);
+    await fs.promises.mkdir(path.dirname(to), { recursive: true });
+    await retry(o, `準備 ${f.path}`, () => fs.promises.copyFile(fullPath(newDir, f.path), to));
+    const handle = await fs.promises.open(to, 'r+');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const st = await fs.promises.stat(to);
+    if (st.size !== f.size || (await sha256File(fs, to)) !== f.sha256) throw new Error(`複写した内容が違います: ${f.path}`);
+  }
 }
 
 /** 親フォルダーを1段ずつ作り、作ったものを覚える。 */
@@ -191,9 +257,16 @@ export async function applySwap(o: SwapOptions): Promise<SwapResult> {
     if (st?.isDirectory()) return fail(`同じ名前のフォルダーがあります: ${f.path}`);
   }
 
+  try {
+    await prepare(o);
+  } catch (err) {
+    await removePlace(o);
+    return fail(`入れ替えの準備ができません: ${errText(err)}`);
+  }
+
   const state: SwapState = {
     backupDir: path.join(installDir, makeBackupDirName(o.now?.() ?? new Date())),
-    moved: [], placed: [], createdDirs: [],
+    moved: [], placed: [], createdDirs: [], order: [],
   };
   try {
     await fs.promises.mkdir(state.backupDir);
@@ -202,8 +275,10 @@ export async function applySwap(o: SwapOptions): Promise<SwapResult> {
   } catch (err) {
     await fs.promises.unlink(path.join(installDir, IN_PROGRESS_MARKER_NAME)).catch(() => {});
     await removeEmptyBackup(o, state);
+    await removePlace(o);
     return fail(`入れ替えの準備ができません: ${errText(err)}`);
   }
+  await writeGuide(o, state.backupDir);
 
   const move = async (rel: string): Promise<void> => {
     const from = fullPath(installDir, rel);
@@ -215,69 +290,77 @@ export async function applySwap(o: SwapOptions): Promise<SwapResult> {
     await makeParents(o, state.backupDir, rel, null);
     await retry(o, `退避 ${rel}`, () => fs.promises.rename(from, fullPath(state.backupDir, rel)));
     state.moved.push(rel);
+    state.order.push(rel);
   };
-  const copy = async (rel: string, size: number, sha256: string): Promise<void> => {
+  /** 旧を退避し、続けて新しいものを本番へ移す。 */
+  const replace = async (rel: string): Promise<void> => {
     await makeParents(o, installDir, rel, state.createdDirs);
-    const to = fullPath(installDir, rel);
+    await move(union.get(key(rel))!);
     state.placed.push(rel); // 途中で失敗しても消せるよう、先に覚える
-    await retry(o, `複写 ${rel}`, () => fs.promises.copyFile(fullPath(newDir, rel), to));
-    const st = await fs.promises.stat(to);
-    if (st.size !== size || (await sha256File(fs, to)) !== sha256) throw new Error(`複写した内容が違います: ${rel}`);
+    if (!state.order.includes(rel)) state.order.push(rel);
+    await retry(o, `差し替え ${rel}`, () => fs.promises.rename(fullPath(placeDirOf(o), rel), fullPath(installDir, rel)));
   };
 
   try {
     const last = new Set([key(exe.path), key(FILE_LIST_NAME)]);
-    for (const [k, rel] of union) if (!last.has(k)) await move(rel);
-    for (const f of o.newList.files) if (!last.has(key(f.path))) await copy(f.path, f.size, f.sha256);
-    const listSource = path.join(newDir, FILE_LIST_NAME);
-    const listSize = (await fs.promises.stat(listSource)).size;
-    const listSha = await sha256File(fs, listSource);
-    await move(FILE_LIST_NAME);
-    await copy(FILE_LIST_NAME, listSize, listSha);
-    // exe は最後。退避と複写を続けて行い、exe が無い時間を短くする
-    await move(union.get(key(exe.path))!);
-    await copy(exe.path, exe.size, exe.sha256);
+    for (const f of o.newList.files) if (!last.has(key(f.path))) await replace(f.path);
+    // 新しい一覧に無くなった旧ファイルは、新しいファイルがそろってから退避する
+    const keep = new Set(o.newList.files.map((f) => key(f.path)));
+    for (const [k, rel] of union) if (!keep.has(k) && !last.has(k)) await move(rel);
+    union.set(key(FILE_LIST_NAME), FILE_LIST_NAME);
+    await replace(FILE_LIST_NAME);
+    await replace(exe.path); // exe は最後
     await removeEmpty(o, installDir, parentDirs(state.moved));
+    await removePlace(o);
     return { ok: true, state };
   } catch (err) {
     const error = errText(err);
     o.log(`入れ替えに失敗: ${error}`);
     const back = await rollbackSwap(o, state);
+    await removePlace(o);
     return { ok: false, error, restored: back.restored, backupDir: back.restored ? null : state.backupDir };
   }
 }
 
-/** 新しく置いたものを消し、退避を全部戻す。1つ失敗しても残りは続ける。 */
+/** 新しく置いたものを消し、退避を全部戻す。1ファイルずつ行い、1つ失敗しても残りは続ける。 */
 export async function rollbackSwap(o: SwapOptions, state: SwapState): Promise<{ restored: boolean; errors: string[] }> {
   const { fs, installDir } = o;
   const errors: string[] = [];
   // 戻している間に止まっても分かるよう、目印を置き直す（commit の後の巻き戻しもある）
   await writeDurable(fs, path.join(installDir, IN_PROGRESS_MARKER_NAME), markerText(o, state.backupDir))
     .catch((e) => o.log(`目印を書けませんでした: ${errText(e)}`));
+  await writeGuide(o, state.backupDir);
   await fs.promises.unlink(path.join(installDir, COMPLETION_MARKER_FILE_NAME)).catch(() => {});
 
-  for (const rel of [...state.placed].reverse()) {
-    try {
-      await retry(o, `取り消し ${rel}`, () => fs.promises.unlink(fullPath(installDir, rel)));
-    } catch (err) {
-      if (errCode(err) !== 'ENOENT') errors.push(`${rel}: ${errText(err)}`);
+  // 差し替えた順の逆に、ファイルごとに「新しいものを消す → 退避から戻す」を続けて行う
+  //（途中で落ちても、欠けるのは同時に1つまで）
+  const placed = new Set(state.placed);
+  const moved = new Set(state.moved);
+  for (const rel of [...state.order].reverse()) {
+    if (placed.has(rel)) {
+      try {
+        await retry(o, `取り消し ${rel}`, () => fs.promises.unlink(fullPath(installDir, rel)));
+      } catch (err) {
+        if (errCode(err) !== 'ENOENT') errors.push(`${rel}: ${errText(err)}`);
+      }
+    }
+    if (moved.has(rel)) {
+      try {
+        await makeParents(o, installDir, rel, null);
+        await retry(o, `復元 ${rel}`, () => fs.promises.rename(fullPath(state.backupDir, rel), fullPath(installDir, rel)));
+      } catch (err) {
+        errors.push(`${rel}: ${errText(err)}`);
+      }
     }
   }
   await removeEmpty(o, installDir, [...state.createdDirs].reverse());
-  for (const rel of state.moved) {
-    try {
-      await makeParents(o, installDir, rel, null);
-      await retry(o, `復元 ${rel}`, () => fs.promises.rename(fullPath(state.backupDir, rel), fullPath(installDir, rel)));
-    } catch (err) {
-      errors.push(`${rel}: ${errText(err)}`);
-    }
-  }
 
   if (errors.length > 0) {
     o.log(`元に戻せないファイルがあります（退避 '${state.backupDir}' を残します）: ${errors.join(' / ')}`);
     return { restored: false, errors };
   }
   await clearMarker(o, state.backupDir, 'restored');
+  await removeGuide(o);
   await removeEmptyBackup(o, state);
   o.log('元の版に戻しました');
   return { restored: true, errors };
@@ -289,4 +372,5 @@ export async function commitSwap(o: SwapOptions, state: SwapState): Promise<void
     path.join(o.installDir, COMPLETION_MARKER_FILE_NAME), `${o.to}\n${(o.now?.() ?? new Date()).toISOString()}\n`, 'utf-8',
   ).catch((err) => o.log(`完了の目印を書けませんでした: ${errText(err)}`));
   await clearMarker(o, state.backupDir, 'done');
+  await removeGuide(o);
 }
