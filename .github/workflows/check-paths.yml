@@ -1,0 +1,40 @@
+name: Check paths
+
+# 日本語を含むインストール先で、Vosk のライブ認識と whisper-cli が動くことを
+# Windows で確かめる。何も公開しない。
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'electron/voskWorker.cjs'
+      - 'src/main/transcription.ts'
+      - 'src/main/whisperArgs.ts'
+      - 'scripts/check-paths.mjs'
+      - '.github/workflows/check-paths.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # TypeScript を直接読み込むので Node.js 22 が要る
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Check Japanese paths
+        run: node --experimental-strip-types scripts/check-paths.mjs

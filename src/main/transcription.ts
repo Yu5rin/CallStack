@@ -1,8 +1,7 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { promises as fs } from 'node:fs';
-import { app } from 'electron';
+import { promises as fs, writeFileSync } from 'node:fs';
 import { CallTranscript, TranscriptSegment, WhisperModel } from '../shared/types';
 import { getDirs } from './paths';
 import { convertMp3ToWav16k } from './ffmpeg';
@@ -11,6 +10,7 @@ import { getUserWhisperDir } from './whisperBinary';
 import { isHaasModel } from '../shared/types';
 import { HAAS_MISSING_MESSAGE, resolveHaasBin, transcribeWithHaas } from './haas';
 import { TranscriptionCancelledError } from './transcriptionErrors';
+import { buildWhisperRun } from './whisperArgs';
 
 export { TranscriptionCancelledError };
 
@@ -108,7 +108,12 @@ export async function transcribe(
   }
   const bin = await resolveWhisperBin(opts.useGpu);
   const modelPath = getModelPath(opts.model);
-  const baseTmp = path.join(app.getPath('temp'), `tts-${Date.now()}`);
+  // whisper-cli には相対パスで渡すため、作業ファイルはモデルと同じ data フォルダに置く
+  // （%TEMP% は別ドライブのことがある）。処理は 1 件ずつなので、前回の残りはここで消す
+  const workDir = path.join(getDirs().userData, 'whisper-work');
+  await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  await fs.mkdir(workDir, { recursive: true });
+  const baseTmp = path.join(workDir, `tts-${Date.now()}`);
   const wavPath = baseTmp + '.wav';
   const outBase = baseTmp;
 
@@ -142,6 +147,7 @@ export async function transcribe(
   } finally {
     await fs.unlink(wavPath).catch(() => {});
     await fs.unlink(`${outBase}.json`).catch(() => {});
+    await fs.unlink(`${outBase}.args`).catch(() => {});
   }
 }
 
@@ -162,19 +168,17 @@ function runWhisper(
   return new Promise((resolve, reject) => {
     // スレッド数を CPU コア数に合わせて高速化（whisper.cpp 既定は最大4スレッド）
     const threads = Math.max(1, Math.min(16, os.cpus()?.length ?? 4));
-    const args = [
-      '-m', model,
-      '-f', wav,
-      '-of', outBase,
-      '-oj',                                  // output JSON with timestamps
-      '-l', lang === 'auto' ? 'auto' : lang,
-      '-t', String(threads),                  // スレッド数（高速化）
-      '-pp',                                  // print progress
-    ];
-    if (prompt && prompt.trim()) {
-      args.push('--prompt', prompt.trim());
-    }
-    const proc = spawn(bin, args);
+    const run = buildWhisperRun({
+      workDir: path.dirname(outBase),
+      model,
+      wav,
+      outBase,
+      language: lang,
+      threads,
+      prompt,
+    });
+    writeFileSync(run.argsFile, run.argsContent, 'utf-8');
+    const proc = spawn(bin, run.args, { cwd: run.cwd });
     if (cancelToken) cancelToken.kill = () => proc.kill();
     let stderr = '';
     // ストール監視: 出力が 10 分止まったらハングとみなして中断する

@@ -63,6 +63,24 @@ function loadLib(dllPath) {
   return lib;
 }
 
+// libvosk のファイル操作は、パスを ANSI コードページとして解釈する（koffi は UTF-8 で渡す）ため、
+// 日本語などを含むパスは開けない。作業フォルダをモデルに移して '.' を渡すと、パスの文字に左右されない。
+// モデルのファイルは生成時にすべて読み込まれるので、直後に作業フォルダを戻す
+// （Windows は作業フォルダになっているフォルダを置き換えられず、モデルの再ダウンロードを妨げる）。
+function createModel(l, modelDir) {
+  const prevDir = process.cwd();
+  process.chdir(modelDir);
+  try {
+    return l.modelNew('.');
+  } finally {
+    try {
+      process.chdir(prevDir);
+    } catch {
+      process.chdir(path.parse(modelDir).root);
+    }
+  }
+}
+
 port.on('message', (e) => {
   const msg = e.data;
   try {
@@ -78,7 +96,7 @@ port.on('message', (e) => {
             loadedModelDir = null;
           }
           console.log(`[vosk-worker] loading model: ${msg.modelDir}`);
-          model = l.modelNew(msg.modelDir);
+          model = createModel(l, msg.modelDir);
           if (!model) throw new Error('Vosk モデルの読み込みに失敗しました');
           loadedModelDir = msg.modelDir;
           console.log('[vosk-worker] model loaded');
