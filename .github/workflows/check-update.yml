@@ -1,0 +1,49 @@
+name: Check update
+
+# 更新の入れ替えを、本物の Windows で通す確認。リリースは作らない。
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'src/main/update/**'
+      - 'scripts/dist-win.mjs'
+      - 'scripts/write-*.mjs'
+      - 'scripts/check-update.mjs'
+      - '.github/workflows/check-update.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      # 文字起こしのエンジンは確認に要らないので、置き場所だけ用意する
+      - name: この版と1つ上の版の ZIP を作る
+        shell: pwsh
+        run: |
+          Set-Content resources/haas/haas-gguf.exe 'dummy'
+          npm run dist:win
+          if ($LASTEXITCODE) { exit 1 }
+          npm version patch --no-git-tag-version
+          npm run dist:win
+          if ($LASTEXITCODE) { exit 1 }
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: 公開済みの 2.13.0 を取る
+        shell: pwsh
+        run: Invoke-WebRequest https://github.com/Yu5rin/CallStack/releases/download/v2.13.0/CallStack-2.13.0-win-x64.zip -OutFile old.zip
+      - name: 更新を通す
+        shell: pwsh
+        run: |
+          $dirs = Get-ChildItem release -Directory | Sort-Object { [version]$_.Name }
+          node scripts/check-update.mjs old.zip $dirs[0].FullName $dirs[1].FullName
