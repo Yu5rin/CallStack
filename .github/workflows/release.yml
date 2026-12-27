@@ -28,20 +28,20 @@ jobs:
         id: tag
         shell: pwsh
         run: |
-          if ($env:GITHUB_EVENT_NAME -eq 'push') {
-            $raw = $env:GITHUB_REF_NAME
-          } else {
-            $raw = $env:INPUT_TAG
-            if ([string]::IsNullOrWhiteSpace($raw)) {
-              $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-              $raw = "v$($pkg.version)"
-            }
-          }
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $raw = $env:INPUT_TAG
+          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = "v$($pkg.version)" }
           $clean = $raw.Trim()
-          if ($clean -notmatch '^v\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$') {
+          # 自動更新が版を比べられる形だけ（-beta などの付いたタグは出さない）
+          if ($clean -cnotmatch '^v\d+\.\d+\.\d+$') {
             Write-Error "Invalid tag '$clean'. Expected vMAJOR.MINOR.PATCH (e.g. v0.2.3)."
             exit 1
           }
+          if ($clean -cne "v$($pkg.version)") {
+            Write-Error "Tag '$clean' does not match package.json version '$($pkg.version)'."
+            exit 1
+          }
+          echo "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
           echo "value=$clean" >> $env:GITHUB_OUTPUT
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
@@ -72,34 +72,67 @@ jobs:
         id: locate
         shell: pwsh
         run: |
-          $zip = Get-ChildItem -Path release -Recurse -Filter "*.zip" | Select-Object -First 1
-          if (-not $zip) {
-            Write-Error "ZIP artifact not found under release/"
-            exit 1
+          $dir = Join-Path 'release' $env:VERSION
+          $name = "CallStack-$($env:VERSION)-win-x64.zip"
+          foreach ($f in @($name, "$name.sha256", 'latest.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) {
+              Write-Error "$f not found under $dir"
+              exit 1
+            }
           }
+          $zip = Get-Item -LiteralPath (Join-Path $dir $name)
           echo "zip_path=$($zip.FullName)" >> $env:GITHUB_OUTPUT
-          echo "zip_name=$($zip.Name)" >> $env:GITHUB_OUTPUT
+          echo "sha_path=$($zip.FullName).sha256" >> $env:GITHUB_OUTPUT
+          echo "json_path=$(Join-Path $zip.DirectoryName 'latest.json')" >> $env:GITHUB_OUTPUT
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
 
+      # タグ・package.json・ZIP 名・exe の版・一覧の版・照合値がすべて同じでなければ出さない
       - name: Verify ZIP contents
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [System.IO.Compression.ZipFile]::OpenRead($env:ZIP_PATH)
-          try {
-            $names = $archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
-          } finally {
-            $archive.Dispose()
+          $version = $env:VERSION
+          $extract = Join-Path $env:RUNNER_TEMP 'verify'
+          Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $extract -Force
+          foreach ($f in @('CallStack.exe', 'callstack-files.json', 'resources/haas/haas-gguf.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $extract $f))) {
+              Write-Error "$f is missing from the ZIP."
+              exit 1
+            }
           }
-          if ($names -notcontains 'resources/haas/haas-gguf.exe') {
-            Write-Error "resources/haas/haas-gguf.exe is missing from the ZIP."
+          $info = (Get-Item -LiteralPath (Join-Path $extract 'CallStack.exe')).VersionInfo
+          $pattern = '^' + [regex]::Escape($version) + '(\.0)?$'
+          foreach ($v in @($info.ProductVersion, $info.FileVersion)) {
+            if ($v -notmatch $pattern) {
+              Write-Error "CallStack.exe version '$v' does not match $version."
+              exit 1
+            }
+          }
+          $list = Get-Content -LiteralPath (Join-Path $extract 'callstack-files.json') -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($list.version -cne $version) {
+            Write-Error "callstack-files.json version '$($list.version)' does not match $version."
+            exit 1
+          }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:ZIP_PATH).Hash.ToLowerInvariant()
+          $name = Split-Path -Leaf $env:ZIP_PATH
+          if ((Get-Content -LiteralPath $env:SHA_PATH -Raw).Trim() -cne "$sha  $name") {
+            Write-Error ".sha256 does not match the ZIP."
+            exit 1
+          }
+          $latest = Get-Content -LiteralPath $env:JSON_PATH -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($latest.version -cne $version -or $latest.file -cne $name -or $latest.sha256 -cne $sha) {
+            Write-Error "latest.json does not match the ZIP."
             exit 1
           }
         env:
+          VERSION: ${{ steps.tag.outputs.version }}
           ZIP_PATH: ${{ steps.locate.outputs.zip_path }}
+          SHA_PATH: ${{ steps.locate.outputs.sha_path }}
+          JSON_PATH: ${{ steps.locate.outputs.json_path }}
 
       # リリース本文は「## 変更点」「## ダウンロード」と README への案内だけにする。
       # インストール方法や主な機能など版をまたいで変わらない説明は README に書く。
-      # 自動更新（src/main/updates.ts）は本文を読まず、添付の名前と digest だけを使う。
+      # 自動更新（src/main/update/）は本文を読まず、添付の ZIP と .sha256 だけを使う。
       - name: Build release notes
         id: notes
         shell: pwsh
@@ -140,7 +173,11 @@ jobs:
           # 公開するまで自動更新の対象にならない）。公開したあとは下書きのまま残さないこと。
           draft: true
           prerelease: false
-          files: ${{ steps.locate.outputs.zip_path }}
+          files: |
+            ${{ steps.locate.outputs.zip_path }}
+            ${{ steps.locate.outputs.sha_path }}
+            ${{ steps.locate.outputs.json_path }}
+          fail_on_unmatched_files: true
           body_path: ${{ steps.notes.outputs.path }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

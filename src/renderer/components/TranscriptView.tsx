@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pencil, X, LocateFixed } from 'lucide-react';
 import { CallTranscript } from '../../shared/types';
 import { formatHMS } from '../utils/format';
+import { bumpEditVersion, registerUnsaved } from '../utils/unsavedEdits';
 
 interface Props {
   transcript: CallTranscript | undefined;
   onSeek?: (sec: number) => void;
   /** セグメントのテキスト修正（whisper の誤認識をその場で直す） */
-  onEditSegment?: (index: number, text: string) => void;
+  onEditSegment?: (index: number, text: string) => void | Promise<void>;
   /** 再生位置（秒）。指定すると該当セグメントをハイライトし自動追従する */
   currentSec?: number | null;
   /** ルート要素の追加クラス（min-h-0 flex-1 などレイアウト指定用） */
@@ -24,6 +25,23 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
   const progScrollUntil = useRef(0);
 
   const segments = transcript?.segments ?? [];
+
+  // 直しかけの行は、更新で再起動する前に確かめる
+  const editRef = useRef({ editIdx, draft, segments, onEditSegment });
+  editRef.current = { editIdx, draft, segments, onEditSegment };
+  useEffect(() => registerUnsaved({
+    id: 'transcript-line',
+    isDirty: () => {
+      const { editIdx: i, draft: d, segments: list } = editRef.current;
+      return i !== null && !!d.trim() && d.trim() !== list[i]?.text;
+    },
+    save: async () => {
+      const { editIdx: i, draft: d, onEditSegment: edit } = editRef.current;
+      if (i !== null && edit) await edit(i, d.trim());
+      setEditIdx(null);
+    },
+    discard: () => setEditIdx(null),
+  }), []);
 
   /** 再生位置に対応するセグメント（開始時刻が currentSec 以下の最後の行） */
   const activeIdx = useMemo(() => {
@@ -117,7 +135,7 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
                     <textarea
                       autoFocus
                       value={draft}
-                      onChange={(e) => setDraft(e.target.value)}
+                      onChange={(e) => { setDraft(e.target.value); bumpEditVersion(); }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commitEdit(); }
                         if (e.key === 'Escape') setEditIdx(null);

@@ -44,15 +44,14 @@ force push・履歴の書き換え（`git filter-branch` 等）・リポジト�
 - リリースのタイトルはタグと同じ表記（`vX.Y.Z`）にする
 - release.yml は `workflow_dispatch` だけで起動する。タグの push を起動条件に戻さないこと
   （下書きを公開するとタグが作られるため、公開直後にもう一度ビルドが走り、書き入れた変更点が仮の文で上書きされる）
-- 自動更新（`src/main/updates.ts`・`src/main/selfUpdate.ts`）はリリース本文を読まない。読むのは
-  `releases.atom`（各 entry のリンク末尾のタグ名）と、新しい版があったときだけ `releases/latest` の
-  `tag_name`・`html_url`・`assets` の `name`・`browser_download_url`・`digest`。
-  API が回数上限（会社などの共有回線で起きる）で使えないときは、タグからダウンロード URL を
-  `releases/download/<tag>/CallStack-<version>-win-x64.zip` の規則で組み立てる。そのため次を崩さないこと:
-  - タグは `vMAJOR.MINOR.PATCH`（版の比較に使う）
-  - 添付の ZIP の名前は正確に `CallStack-<version>-win-x64.zip`（`<version>` はタグから `v` を除いたもの）。
-    この形の添付は1つだけにする。名前の付け方を変えるなら `src/main/updateCheckLogic.ts` の
-    `buildAssetFileName` も直す
-  - 検証に使う SHA256 は添付の `digest`（GitHub が付ける `sha256:...`）で、本文の表の SHA256 は読まない。
-    本文の書き方を変えても自動更新には影響しない
-  - 下書き・プレリリースは `releases/latest` に出ない。Actions は下書きで作るので、変更点を書き入れたら必ず公開する（プレリリースにはしない）
+- 自動更新（`src/main/update/`）はリリース本文を読まない。GitHub の API も使わない。読むのは
+  `releases.atom`（各 entry のリンク末尾のタグ名）と、新しい版があるときの添付
+  `CallStack-<version>-win-x64.zip.sha256`、更新するときの ZIP だけ。次を崩さないこと:
+  - タグは `vMAJOR.MINOR.PATCH`（版の比較に使う。`-beta` などは付けない）。`package.json` の版と同じにする
+  - 添付は `CallStack-<version>-win-x64.zip`・同名に `.sha256` を足したもの・`latest.json` の3つ
+    （`npm run dist:win` が作る）。名前を変えるなら `src/main/update/source.ts` の `assetFileName` も直す。
+    v2.13.0 以前の版は、名前が `-win-x64.zip` で終わる添付と、その `digest` を使うので、この形の ZIP は1つだけにする
+  - ZIP の直下に `callstack-files.json`（`scripts/write-file-list.mjs` が作る）。版はタグと同じ
+  - 下書き・プレリリースは利用者に届かない。Actions は下書きで作るので、変更点を書き入れたら必ず公開する（プレリリースにはしない）
+  - 適用する役との約束（起動引数・合図・一覧の形）は後の版で変えない（`src/main/update/protocol.ts` の冒頭）。
+    旧版からの `--callstack-apply-update=` も受け続ける

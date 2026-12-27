@@ -8,10 +8,22 @@ interface ToastItem {
   type: ToastType;
   message: string;
   leaving?: boolean;
+  /** 閉じるまで残す */
+  sticky?: boolean;
+}
+
+export interface ToastOptions {
+  sticky?: boolean;
+}
+
+export interface ToastHandle {
+  /** 内容を差し替える */
+  update: (message: string, type?: ToastType, options?: ToastOptions) => void;
+  close: () => void;
 }
 
 interface ToastApi {
-  show: (message: string, type?: ToastType) => void;
+  show: (message: string, type?: ToastType, options?: ToastOptions) => ToastHandle;
   success: (message: string) => void;
   error: (message: string) => void;
   info: (message: string) => void;
@@ -48,13 +60,36 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     }, 200);
   }, []);
 
-  const show = useCallback(
-    (message: string, type: ToastType = 'info') => {
-      const id = nextId.current++;
-      setToasts((prev) => [...prev.slice(-4), { id, type, message }]);
-      window.setTimeout(() => dismiss(id), type === 'error' ? 8000 : 4500);
+  const timers = useRef(new Map<number, number>());
+  const schedule = useCallback(
+    (id: number, type: ToastType, options?: ToastOptions) => {
+      window.clearTimeout(timers.current.get(id));
+      if (options?.sticky) return;
+      timers.current.set(id, window.setTimeout(() => dismiss(id), type === 'error' ? 8000 : 4500));
     },
     [dismiss],
+  );
+
+  const show = useCallback(
+    (message: string, type: ToastType = 'info', options?: ToastOptions): ToastHandle => {
+      const id = nextId.current++;
+      // 多いときは古いものから消す（閉じるまで残すものは残す）
+      setToasts((prev) => {
+        const keep = new Set(prev.filter((t) => !t.sticky).slice(-4).map((t) => t.id));
+        return [...prev.filter((t) => t.sticky || keep.has(t.id)), { id, type, message, sticky: options?.sticky }];
+      });
+      schedule(id, type, options);
+      return {
+        update: (next, nextType = type, nextOptions) => {
+          setToasts((prev) => prev.map((t) => (t.id === id
+            ? { ...t, message: next, type: nextType, sticky: nextOptions?.sticky }
+            : t)));
+          schedule(id, nextType, nextOptions);
+        },
+        close: () => dismiss(id),
+      };
+    },
+    [dismiss, schedule],
   );
 
   const api: ToastApi = {

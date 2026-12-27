@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils, IpcRendererEvent } from 'electron';
 import type {
-  CallRecord, Settings, CsvExportOptions, AppEvent, SelfUpdateAutoState, CsvImportResult, WhisperModel, HudSize, RecordKind,
+  CallRecord, Settings, CsvExportOptions, AppEvent, UpdateCheckResult, UpdateStatusInfo, UpdateNotice, CsvImportResult, WhisperModel, HudSize, RecordKind,
   AudioSourceLabel, RecordingSourceConfig, VoskLiveModel, AppInfo,
 } from '../shared/types';
 import type { EffectiveTheme } from '../shared/titlebarTheme';
@@ -45,26 +45,16 @@ const api = {
       ipcRenderer.invoke('app:choose-dir', title),
   },
   update: {
-    check: (): Promise<{
-      ok: boolean; current: string; latest?: string; hasUpdate?: boolean; url?: string; error?: string;
-      rateLimited?: boolean; sha256Missing?: boolean;
-    }> => ipcRenderer.invoke('update:check'),
-    openReleases: (url?: string): Promise<boolean> => ipcRenderer.invoke('update:open-releases', url),
-    /** 今すぐ更新を確認し、あれば自動でダウンロード・検証・展開まで進める（Windows限定） */
-    prepareNow: (): Promise<{ ok: boolean; hasUpdate?: boolean; version?: string; error?: string }> =>
-      ipcRenderer.invoke('update:prepareNow'),
-    /** 準備済みの更新を適用して再起動する（記録中は拒否される） */
-    applyNow: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('update:applyNow'),
-    /** 自己更新の現在の進行状況 */
-    selfStatus: (): Promise<{ status: string; version: string | null }> => ipcRenderer.invoke('update:selfStatus'),
-    /** 自動入れ替えの現在の状態（待機中・カウントダウン中など） */
-    autoState: (): Promise<SelfUpdateAutoState> => ipcRenderer.invoke('update:autoState'),
-    /** 予告された再起動を今すぐ行う（記録中などで適用できない場合は ok:false） */
-    restartNow: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('update:restartNow'),
-    /** 予告を取り消し、アプリを終了するときに更新する */
-    postpone: (): Promise<boolean> => ipcRenderer.invoke('update:postpone'),
-    /** 配布物の置き場まで実際に接続できるか確かめる（うまく更新できないときの切り分け用） */
-    checkConnection: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke('update:checkConnection'),
+    status: (): Promise<UpdateStatusInfo> => ipcRenderer.invoke('update:status'),
+    check: (): Promise<UpdateCheckResult> => ipcRenderer.invoke('update:check'),
+    /** 最後に確認した版をダウンロードして入れ替える。成功するとアプリが終了する */
+    install: (editVersion: number, discard: boolean): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('update:install', editVersion, discard),
+    /** 最後に確認した結果の配布元を開く */
+    openPage: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('update:open-page'),
+    notices: (): Promise<UpdateNotice[]> => ipcRenderer.invoke('update:notices'),
+    editVersion: (version: number): void => ipcRenderer.send('update:edit-version', version),
+    discarded: (): void => ipcRenderer.send('update:discarded'),
   },
   settings: {
     get: (): Promise<Settings> => ipcRenderer.invoke('settings:get'),

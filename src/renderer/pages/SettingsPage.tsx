@@ -14,6 +14,8 @@ import { ModelManager } from '../components/ModelManager';
 import { useToast } from '../components/Toast';
 import { toUserMessage } from '../utils/errorMessage';
 import { Switch } from '../components/settings/Switch';
+import { CheckOnStartupRow, CurrentVersionRow, UpdateActionsRow, UpdateSourceRow } from '../update/UpdateSettings';
+import { bumpEditVersion, registerUnsaved, type UnsavedEntry } from '../utils/unsavedEdits';
 import { Segmented } from '../components/settings/Segmented';
 import { SettingsRow } from '../components/settings/SettingsRow';
 import { rowMatches, RowMeta } from '../components/settings/searchUtils';
@@ -734,282 +736,6 @@ function SourceConfigRow({
   );
 }
 
-/** バージョン確認・自動更新・通信診断 */
-function UpdateVersionSection({
-  checkOnStartup,
-  onToggleCheckOnStartup,
-  autoUpdateEnabled,
-  onToggleAutoUpdate,
-  autoInstallUpdates,
-  onToggleAutoInstall,
-}: {
-  checkOnStartup: boolean;
-  onToggleCheckOnStartup: (v: boolean) => void;
-  autoUpdateEnabled: boolean;
-  onToggleAutoUpdate: (v: boolean) => void;
-  autoInstallUpdates: boolean;
-  onToggleAutoInstall: (v: boolean) => void;
-}) {
-  const [info, setInfo] = useState<AppInfo | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
-  const [updateUrl, setUpdateUrl] = useState<string | null>(null);
-  const [checkFailed, setCheckFailed] = useState(false);
-  const [latestCheck, setLatestCheck] = useState<{ latest?: string; hasUpdate?: boolean } | null>(null);
-  const [sha256Missing, setSha256Missing] = useState(false);
-  // 自己更新（ダウンロード→検証→展開→適用）の進行状況
-  const [selfStatus, setSelfStatus] = useState<{ status: string; version?: string; pct?: number | null; error?: string }>({ status: 'idle' });
-  const [applyError, setApplyError] = useState<string | null>(null);
-  // 自動入れ替えの待ち・予告の状態（記録中は待つ／30秒の予告中）
-  const [autoPhase, setAutoPhase] = useState<{
-    phase: 'idle' | 'waiting' | 'countdown' | 'postponed';
-    reason: 'call' | 'recording' | 'finalizing' | 'transcription' | null;
-    deadline?: number;
-  }>({ phase: 'idle', reason: null });
-  const [autoSecLeft, setAutoSecLeft] = useState(0);
-  const [connChecking, setConnChecking] = useState(false);
-  const [connResult, setConnResult] = useState<{ ok: boolean; message: string } | null>(null);
-
-  useEffect(() => {
-    window.api.app.info().then(setInfo).catch(() => {});
-    // 画面を開き直した場合に、進行中/準備済みの更新状態を復元する
-    window.api.update.selfStatus().then((s) => setSelfStatus({ status: s.status, version: s.version ?? undefined })).catch(() => {});
-    window.api.update.autoState().then((st) => {
-      setAutoPhase({
-        phase: st.phase,
-        reason: st.reason,
-        deadline: st.secondsLeft != null ? Date.now() + st.secondsLeft * 1000 : undefined,
-      });
-    }).catch(() => {});
-    const off = window.api.onEvent((e: AppEvent) => {
-      if (e.type === 'selfupdate:restart-scheduled') {
-        setAutoPhase({ phase: 'countdown', reason: null, deadline: Date.now() + e.seconds * 1000 });
-        return;
-      }
-      if (e.type === 'selfupdate:restart-cancelled') {
-        setAutoPhase((p) => (p.phase === 'countdown' ? { phase: 'idle', reason: null } : p));
-        return;
-      }
-      if (e.type === 'selfupdate:waiting') {
-        setAutoPhase((p) => (e.reason
-          ? { phase: 'waiting', reason: e.reason }
-          : p.phase === 'waiting' ? { phase: 'idle', reason: null } : p));
-        return;
-      }
-      if (e.type !== 'selfupdate:status') return;
-      const pct = e.totalBytes ? Math.round(((e.receivedBytes ?? 0) / e.totalBytes) * 100) : null;
-      setSelfStatus({ status: e.status, version: e.version, pct, error: e.error ? toUserMessage(e.error, '更新に失敗しました') : e.error });
-    });
-    return () => off();
-  }, []);
-
-  useEffect(() => {
-    if (autoPhase.phase !== 'countdown' || !autoPhase.deadline) return;
-    const deadline = autoPhase.deadline;
-    const tick = () => setAutoSecLeft(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
-    tick();
-    const id = window.setInterval(tick, 500);
-    return () => window.clearInterval(id);
-  }, [autoPhase]);
-
-  const check = async () => {
-    setChecking(true);
-    setResult(null);
-    setUpdateUrl(null);
-    setCheckFailed(false);
-    setLatestCheck(null);
-    setSha256Missing(false);
-    try {
-      const r = await window.api.update.check();
-      if (!r.ok) {
-        setResult(`更新を確認できませんでした（${toUserMessage(r.error, '不明なエラー')}）`);
-        setUpdateUrl('https://github.com/Yu5rin/CallStack/releases/latest');
-        setCheckFailed(true);
-      } else if (r.hasUpdate) {
-        setResult(`新しいバージョン v${r.latest} が利用できます（現在 v${r.current}）`);
-        setUpdateUrl(r.url ?? null);
-        setLatestCheck({ latest: r.latest, hasUpdate: true });
-        setSha256Missing(!!r.sha256Missing);
-      } else {
-        setResult(`最新です（v${r.current}）`);
-      }
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  const updateNow = async () => {
-    setApplyError(null);
-    setCheckFailed(false);
-    setSelfStatus({ status: 'downloading' });
-    const r = await window.api.update.prepareNow();
-    if (!r.ok) {
-      setSelfStatus({ status: 'error', error: toUserMessage(r.error, '更新の準備に失敗しました') });
-      setCheckFailed(true);
-      setUpdateUrl('https://github.com/Yu5rin/CallStack/releases/latest');
-    } else if (!r.hasUpdate) {
-      setSelfStatus({ status: 'idle' });
-    }
-    // hasUpdate=true の場合、以降の進行状況は selfupdate:status イベントで更新される
-  };
-
-  const applyNow = async () => {
-    setApplyError(null);
-    const r = await window.api.update.applyNow();
-    if (!r.ok) {
-      setApplyError(toUserMessage(r.error, '適用に失敗しました'));
-      setUpdateUrl('https://github.com/Yu5rin/CallStack/releases/latest');
-    }
-    // 成功時はアプリが終了するため、ここには戻ってこない
-  };
-
-  const checkConnection = async () => {
-    setConnChecking(true);
-    setConnResult(null);
-    try {
-      const r = await window.api.update.checkConnection();
-      setConnResult(r);
-    } catch (err) {
-      setConnResult({ ok: false, message: toUserMessage(err, '通信の確認に失敗しました') });
-    } finally {
-      setConnChecking(false);
-    }
-  };
-
-  const selfStatusLabel: Record<string, string> = {
-    idle: '',
-    downloading: 'ダウンロード中…',
-    verifying: '検証中…',
-    extracting: '展開中…',
-    ready: '適用の準備ができました',
-    error: 'エラー',
-  };
-  const preparing = selfStatus.status === 'downloading' || selfStatus.status === 'verifying' || selfStatus.status === 'extracting';
-  const anyFailed = checkFailed || selfStatus.status === 'error' || !!applyError;
-
-  return (
-    <div className="w-full space-y-3">
-      <div className="flex flex-wrap items-center gap-3">
-        <span className="font-mono text-sm text-ink">
-          CallStack v{info?.version ?? '…'}
-        </span>
-        <button
-          onClick={check}
-          disabled={checking}
-          className="rounded-md border border-rule bg-surface px-3 py-1 text-xs font-medium text-ink hover:bg-paper disabled:opacity-50"
-        >
-          {checking ? '確認中…' : <><RefreshCw size={12} className="mr-1 inline align-[-1px]" />更新を確認</>}
-        </button>
-        {latestCheck?.hasUpdate && selfStatus.status !== 'ready' && !(autoInstallUpdates && preparing) && (
-          <button
-            onClick={updateNow}
-            disabled={preparing}
-            className="rounded-md bg-accent px-3 py-1 text-xs font-medium text-on-accent hover:bg-accent/90 disabled:opacity-50"
-          >
-            今すぐ更新
-          </button>
-        )}
-        {selfStatus.status === 'ready' && (
-          <button
-            onClick={applyNow}
-            className="rounded-md bg-accent px-3 py-1 text-xs font-medium text-on-accent hover:bg-accent/90"
-          >
-            v{selfStatus.version} を適用して再起動
-          </button>
-        )}
-        {preparing && (
-          <span className="text-xs text-ink-mute">
-            {selfStatusLabel[selfStatus.status]}
-            {selfStatus.status === 'downloading' && selfStatus.pct != null && ` ${selfStatus.pct}%`}
-          </span>
-        )}
-        {anyFailed && updateUrl && (
-          <button
-            onClick={() => void window.api.update.openReleases(updateUrl)}
-            className="rounded-md border border-rule bg-surface px-3 py-1 text-xs text-ink hover:bg-paper"
-          >
-            リリースページを開く
-          </button>
-        )}
-      </div>
-      {result && <div className="text-xs text-ink-mute">{result}</div>}
-      {sha256Missing && (
-        <div className="text-xs text-pending">
-          配布元が混み合っていたため、ダウンロード内容の照合（SHA256）は省いて更新します（HTTPS通信のため転送中の破損は防げます）。
-        </div>
-      )}
-      {selfStatus.status === 'ready' && autoInstallUpdates && autoPhase.phase === 'waiting' && (
-        <div className="text-xs text-ink-mute">
-          v{selfStatus.version} の準備ができました。{autoPhase.reason === 'transcription' ? '文字起こし' : '記録'}が終わったら自動で再起動します
-        </div>
-      )}
-      {selfStatus.status === 'ready' && autoInstallUpdates && autoPhase.phase === 'countdown' && (
-        <div className="text-xs text-ink">
-          v{selfStatus.version} に更新します。{autoSecLeft}秒後に再起動します（メイン画面上部のお知らせから「あとで」を選べます）
-        </div>
-      )}
-      {selfStatus.status === 'ready' && autoPhase.phase === 'postponed' && (
-        <div className="text-xs text-ink-mute">
-          v{selfStatus.version} は、アプリを終了するときに更新します
-        </div>
-      )}
-      {selfStatus.status === 'error' && selfStatus.error && (
-        <div className="text-xs text-danger">{selfStatus.error}</div>
-      )}
-      {applyError && <div className="text-xs text-danger">{applyError}</div>}
-
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        <button
-          onClick={checkConnection}
-          disabled={connChecking}
-          className="rounded-md border border-rule bg-surface px-3 py-1 text-xs font-medium text-ink hover:bg-paper disabled:opacity-50"
-        >
-          {connChecking ? '確認中…' : '通信を確かめる'}
-        </button>
-      </div>
-      {connResult && (
-        <div className={`text-xs ${connResult.ok ? 'text-ink-mute' : 'text-danger'}`}>
-          {connResult.message}
-        </div>
-      )}
-      <p className="text-xs text-ink-mute">
-        配布物の置き場まで実際に通信が届くかだけを確かめます（更新はしません）。
-        詳しい内訳は「フォルダを開く」のログフォルダの app.log に残ります。会社のネットワークなど、
-        同じ回線を多くの人が使う環境では、GitHub への問い合わせが回数の上限に達して
-        自動更新が失敗し続けることがあります（README の「自動更新について」参照）。
-      </p>
-
-      <div className="flex items-center gap-2 pt-1 text-sm text-ink">
-        <Switch id="swCheckOnStartup" checked={checkOnStartup} onChange={onToggleCheckOnStartup} />
-        <label htmlFor="swCheckOnStartup" className="cursor-pointer">起動時に新しいバージョンを確認して通知する</label>
-      </div>
-      <div>
-        <div className="flex items-center gap-2 text-sm text-ink">
-          <Switch id="swAutoInstall" checked={autoInstallUpdates} disabled={!checkOnStartup} onChange={onToggleAutoInstall} />
-          <label htmlFor="swAutoInstall" className="cursor-pointer">新しい版を自動で入れ替える</label>
-        </div>
-        <p className="mt-1 text-xs text-ink-mute">
-          新しい版が見つかると、ダウンロードと確認のあと自動で再起動して入れ替えます。記録中・文字起こし中は終わるまで待ちます
-        </p>
-      </div>
-      {!autoInstallUpdates && (
-        <div>
-          <div className="flex items-center gap-2 text-sm text-ink">
-            <Switch id="swAutoUpdate" checked={autoUpdateEnabled} disabled={!checkOnStartup} onChange={onToggleAutoUpdate} />
-            <label htmlFor="swAutoUpdate" className="cursor-pointer">新しい版を見つけたら、ダウンロードまで自動で済ませておく</label>
-          </div>
-          <p className="mt-1 text-xs text-ink-mute">
-            OFF でも「今すぐ更新」自体は変わらず使えます。ON にすると、通知をクリックしたときに
-            待たされないよう、ダウンロード・検証・展開までを先に済ませておきます。
-            実際にアプリを再起動して適用するのは、通知をクリックするか上のボタンを押したときだけです
-            （記録中は適用されません）。
-          </p>
-        </div>
-      )}
-    </div>
-  );
-}
-
 const KONAMI = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'b', 'a'];
 const GPU_UNLOCK_KEY = 'callstack.gpuUnlocked';
 const LAST_CATEGORY_KEY = 'callstack.settingsLastCategory';
@@ -1106,24 +832,45 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
   // Persist the draft as soon as it differs from the latest incoming settings.
   // 200ms debounce keeps text fields (tag names, numbers) from spamming IPC.
   const saveTimer = useRef<number | null>(null);
+  const saveFailed = useRef(false);
+  const persist = (next: Settings): Promise<void> => {
+    lastIncoming.current = next;
+    return onSave(next)
+      .then(() => {
+        saveFailed.current = false;
+        setSaveError(null);
+        setSaveStatus('saved');
+        if (savedTimer.current !== null) window.clearTimeout(savedTimer.current);
+        savedTimer.current = window.setTimeout(() => setSaveStatus('idle'), 2200);
+      })
+      .catch((err) => {
+        saveFailed.current = true;
+        setSaveStatus('error');
+        setSaveError(toUserMessage(err, '保存に失敗しました'));
+        throw err;
+      });
+  };
+  const clearSaveTimer = () => {
+    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+  };
   const commit = (next: Settings) => {
     setDraft(next);
-    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    bumpEditVersion();
+    clearSaveTimer();
     saveTimer.current = window.setTimeout(() => {
       saveTimer.current = null;
-      lastIncoming.current = next;
-      onSave(next)
-        .then(() => {
-          setSaveError(null);
-          setSaveStatus('saved');
-          if (savedTimer.current !== null) window.clearTimeout(savedTimer.current);
-          savedTimer.current = window.setTimeout(() => setSaveStatus('idle'), 2200);
-        })
-        .catch((err) => {
-          setSaveStatus('error');
-          setSaveError(toUserMessage(err, '保存に失敗しました'));
-        });
+      persist(next).catch(() => {});
     }, 200);
+  };
+
+  /** 確認先は確定したときにだけ保存する。誤りならメインが断るので、画面の値も変えない */
+  const saveUpdateSource = async (updateSource: string) => {
+    clearSaveTimer();
+    const next = { ...draftRef.current, updateSource };
+    await onSave(next);
+    lastIncoming.current = next;
+    setDraft(next);
   };
 
   const update = (patch: Partial<Settings>) => commit({ ...draftRef.current, ...patch });
@@ -1147,8 +894,30 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
   const commitTags = (tags: TagDef[]) => {
     const next = { ...draftRef.current, tags };
     if (tagsValid(tags)) commit(next);
-    else setDraft(next);
+    else { setDraft(next); bumpEditVersion(); }
   };
+  // 更新で再起動する前に確かめる「保存していない入力」（保存待ちと、直しかけのタグ名）
+  const unsavedRef = useRef<Omit<UnsavedEntry, 'id'>>(null!);
+  unsavedRef.current = {
+    isDirty: () => saveTimer.current !== null || saveFailed.current || !tagsValid(draftRef.current.tags),
+    save: async () => {
+      if (!tagsValid(draftRef.current.tags)) throw new Error('タグ名が空か、重なっています');
+      clearSaveTimer();
+      await persist(draftRef.current);
+    },
+    discard: () => {
+      clearSaveTimer();
+      saveFailed.current = false;
+      setDraft(settings);
+    },
+  };
+  useEffect(() => registerUnsaved({
+    id: 'settings',
+    isDirty: () => unsavedRef.current.isDirty(),
+    save: () => unsavedRef.current.save(),
+    discard: () => unsavedRef.current.discard(),
+  }), []);
+
   const updateTag = (idx: number, patch: Partial<TagDef>) => {
     const tags = draftRef.current.tags.slice();
     tags[idx] = { ...tags[idx], ...patch };
@@ -2000,20 +1769,37 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
           rows: [
             {
               id: 'updateVersion',
-              label: 'バージョン情報と更新',
-              description: '更新の確認・自動更新の設定・通信の診断',
-              keywords: ['更新', 'バージョン', '通信を確かめる', 'アップデート', '自動で入れ替える', '再起動'],
-              full: true,
+              label: 'いまの版',
+              keywords: ['更新', 'バージョン', 'アップデート'],
+              render: () => <CurrentVersionRow />,
+            },
+            {
+              id: 'checkOnStartup',
+              label: '起動時に確認',
+              description: '見つかったときは知らせるだけで、勝手には入れ替えません。起動中の1日1回の確認も、この設定に従います',
+              keywords: ['更新', 'アップデート', '起動', '通知'],
+              controlId: 'swCheckOnStartup',
               render: () => (
-                <UpdateVersionSection
-                  checkOnStartup={draft.checkUpdatesOnStartup}
-                  onToggleCheckOnStartup={(v) => update({ checkUpdatesOnStartup: v })}
-                  autoUpdateEnabled={draft.autoUpdateEnabled ?? false}
-                  onToggleAutoUpdate={(v) => update({ autoUpdateEnabled: v })}
-                  autoInstallUpdates={draft.autoInstallUpdates !== false}
-                  onToggleAutoInstall={(v) => update({ autoInstallUpdates: v })}
+                <CheckOnStartupRow
+                  checked={draft.checkUpdatesOnStartup}
+                  onChange={(v) => update({ checkUpdatesOnStartup: v })}
                 />
               ),
+            },
+            {
+              id: 'updateSource',
+              label: '確認先',
+              description: 'インターネットに出られないときは、共有フォルダ（例: \\\\server\\tools\\CallStack）や、社内の Web サーバーの latest.json の URL を指定できます',
+              keywords: ['更新', '確認先', '共有フォルダ', '社内'],
+              controlId: 'updateSource',
+              full: true,
+              render: () => <UpdateSourceRow value={draft.updateSource ?? ''} onSave={saveUpdateSource} />,
+            },
+            {
+              id: 'updateActions',
+              label: '更新の確認',
+              keywords: ['更新', '今すぐ', 'ログ'],
+              render: () => <UpdateActionsRow />,
             },
           ],
         },

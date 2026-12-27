@@ -1,11 +1,11 @@
 /**
- * 更新の入れ替え（selfUpdate.ts）でインストール先フォルダを退避した `.old` フォルダを、
+ * 更新の入れ替え（update/applier.ts）でインストール先フォルダを退避した `.old` フォルダを、
  * 次回起動時に消してよいかどうかの判定。
  *
  * Pane（C#版・/home/user/yu5rin/pane の UpdateLeftoverPolicy.cs）の設計を移植している。
  *
  * 【なぜ必要か】
- * 入れ替え（新しい版の exe による適用。updateApplier.ts）は、旧インストール先の中身を退避フォルダ
+ * 入れ替え（新しい版の exe による適用。update/applier.ts）は、旧インストール先の中身を退避フォルダ
  * （現行は インストール先内の `.callstack-old-*`、〜2.10.0 は隣の `.old`）へ移してから新しい版を置く。
  * 途中で電源断・強制終了が起きると、退避フォルダだけが残ったまま入れ替えが完了しない状態になりうる。
  * 以下、`.old` は退避フォルダ全般を指す。従来の CallStack（cleanupOldInstallDir）は

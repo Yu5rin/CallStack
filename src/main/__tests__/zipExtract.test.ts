@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import { extractZip } from '../zipExtract.ts';
 
 // electron のメインプロセスでは resources/app.asar というパス（*.asar というセグメント）に
-// 触れると asar パッチ付きの fs が誤作動する（selfUpdate.ts のコメント参照）。extractZip は
+// 触れると asar パッチ付きの fs が誤作動する（update/service.ts のコメント参照）。extractZip は
 // 展開に使う fs を注入できるようにしてこれを避けているが、この関数自体は electron に依存しない
 // 純粋なモジュールなので、ここでは素の node:fs を注入してテストする。
 

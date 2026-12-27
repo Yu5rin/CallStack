@@ -2,7 +2,8 @@ import { app, BrowserWindow, ipcMain, dialog, session, shell, powerSaveBlocker, 
 import { promises as fs, writeFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-// 更新の適用モードでは .asar を素のファイルとして扱う必要があるため original-fs を使う（selfUpdate.ts 参照）
+import net from 'node:net';
+// 更新の適用モードでは .asar を素のファイルとして扱う必要があるため original-fs を使う
 import originalFs from 'original-fs';
 import { nanoid } from 'nanoid';
 import { Store } from './store';
@@ -11,7 +12,6 @@ import {
   CallTranscript, WhisperModel, RecordKind, AudioSourceLabel, Marker,
   RecordingSourceConfig, VoskLiveModel, TranscriptSegment, LiveEngineId,
   getRecordTags, tagsPatch,
-  SelfUpdateAutoState,
 } from '../shared/types';
 import { registerShortcuts, unregisterAll } from './shortcuts';
 import {
@@ -70,22 +70,27 @@ import {
 } from './haasLive';
 import { resolveHaasBin } from './haas';
 import { migrateDefaultModel } from '../shared/defaultModel';
-import { checkForUpdate, checkOnStartup, getLastCheckAt, UpdateCheckResult } from './updates';
-import { isAllowedUpdateUrl, buildLatestReleasePageUrl } from './updateCheckLogic';
+import { createUpdater } from './update/service';
+import { gateReason } from './update/gate';
 import {
-  isSelfUpdateSupported, prepareUpdate, applyPreparedUpdate, cleanupOldInstallDir, carryOverFromOldInstallDir,
-  getSelfUpdateStatus, checkConnection, applyPreparedUpdateOnQuit, isApplyScriptLaunched, hasPreparedUpdate,
-} from './selfUpdate';
-import { parseApplyArg, runApplyUpdate, waitForPidExit, type ApplyUpdateArgs, type ApplierFs } from './updateApplier';
-import {
-  canAutoApply, waitingTargetLabel, shouldApplyOnQuit, AUTO_RESTART_COUNTDOWN_SEC, AutoApplyBlockReason,
-} from './autoUpdatePolicy';
+  parseApplyArg, parseApplyV2, hasApplyV2, parseUpdatedFrom, UPDATE_FAILED_SWITCH,
+  type ApplyV2Args, type LegacyApplyArgs,
+} from './update/protocol';
+import { createApplierV2, createLegacyApplier, type ApplierDeps, type ApplierRun } from './update/applier';
+import { acquireLock, probeSwapLock } from './update/lock';
+import { appendUpdateLog } from './update/updateLog';
+import { parseSource } from './update/source';
+import type { UpdateFs } from './update/updateFs';
 
 // データフォルダ（userData / sessionData）の決定。store・ログ・単一起動ロック・Chromium の
 // セッションなど、userData を使うものより前に行う（dataLocation.ts / dataLocationRunner.ts）。
 // 更新の適用モードでは exe の隣（＝ステージング）に data を作らないよう、一時フォルダを使う。
-const applyModeArgs = parseApplyArg(process.argv);
-initDataLocation(!!applyModeArgs);
+// 更新の起動引数は最初に読む（ほかの引数処理には渡さない）。
+const updatedFrom = parseUpdatedFrom(process.argv);
+const updateFailed = process.argv.includes(UPDATE_FAILED_SWITCH);
+const applyV2Args = parseApplyV2(process.argv);
+const legacyApplyArgs = parseApplyArg(process.argv);
+initDataLocation(hasApplyV2(process.argv) || !!legacyApplyArgs);
 
 registerAppProtocolPrivilege();
 
@@ -120,6 +125,42 @@ let finalizingCount = 0;
 /** アプリ終了フロー中フラグ */
 let shuttingDown = false;
 
+/** 進行中の、モデルなどのダウンロードと音声の取り込み（終わるまで更新しない） */
+let downloadCount = 0;
+let importingCount = 0;
+
+const UPDATING_MESSAGE = '更新中のため、いまは始められません。';
+
+const updater = createUpdater({
+  settings: () => store.getSettings(),
+  gate: () => gateReason({
+    activeCall: !!getActive(),
+    recording: lastRecordingState.recording,
+    finalizing: finalizingCount > 0,
+    transcriptionBusy: transcriptionQueueLength() > 0,
+    modelDownload: downloadCount > 0,
+    live: liveSession !== null,
+    importing: importingCount > 0,
+  }),
+  broadcast: (event) => broadcast('app-event', event),
+  flush: () => store.flush(),
+  discardEdits: () => new Promise<void>((resolve, reject) => {
+    const done = (): void => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      ipcMain.off('update:discarded', done);
+      reject(new Error('画面の応答がないため、更新を中止しました'));
+    }, 3000);
+    ipcMain.once('update:discarded', done);
+    broadcast('app-event', { type: 'update:discard' });
+  }),
+  quit: () => {
+    markForceQuit();
+    app.quit();
+    // 終われないと適用する役が待ち続けるので、時間を区切る
+    setTimeout(() => app.exit(0), 10_000);
+  },
+});
+
 // ============ スリープ抑止 ============
 // 記録中（=録音の可能性あり）または文字起こし中は PC のスリープを防ぐ。
 // スリープすると録音が途切れ、whisper も中断されるため。
@@ -135,9 +176,6 @@ function updatePowerBlocker(): void {
     powerBlockerId = null;
     logInfo('power', 'sleep blocker OFF');
   }
-  // 記録の開始・終了、録音の保存、文字起こしの開始・終了のたびにここを通るので、
-  // 自動入れ替えの待ち・カウントダウンの判定もここで更新する（準備済みでなければ即戻る）。
-  evaluateAutoApply();
 }
 
 // ============ クラッシュ復旧用ハートビート（F15） ============
@@ -227,6 +265,10 @@ function stopTickLoop() {
 function startCall(kind: RecordKind = 'call', meta?: Partial<CallRecord>): CallRecord | null {
   if (getActive()) {
     notify('CallStack', '進行中の記録があります。先に終了してください。');
+    return null;
+  }
+  if (updater.isCommitting()) {
+    notify('CallStack', UPDATING_MESSAGE);
     return null;
   }
   const now = new Date().toISOString();
@@ -692,6 +734,10 @@ const trayHandlers: TrayHandlers = {
     if (r) notify('CSV 書き出し完了', `${r.count} 件を ${r.path} に書き出しました`);
   },
   onQuit: () => {
+    if (updater.isBusy() && !updater.isExiting()) {
+      notify('CallStack', '更新中です。終わるまで終了できません。');
+      return;
+    }
     markForceQuit();
     app.quit();
   },
@@ -783,12 +829,6 @@ function applySettingsSideEffects(prev: Settings, next: Settings): void {
   if (prev.hudLiveVisible !== next.hudLiveVisible
     || prev.transcription.liveEnabled !== next.transcription.liveEnabled) {
     updateLiveWindow();
-  }
-  // 自動入れ替えの ON/OFF に追随（OFF なら予告を取り消し、ON なら準備済みの更新を判定し直す）
-  if (prev.autoInstallUpdates !== next.autoInstallUpdates) {
-    cancelAutoApplyCountdown(true);
-    postponedToQuit = false;
-    evaluateAutoApply();
   }
   // Teams 検知の ON/OFF に追随
   if (prev.teamsDetectEnabled !== next.teamsDetectEnabled) {
@@ -915,6 +955,11 @@ function setupIpc(): void {
   ipcMain.handle('settings:get', () => store.getSettings());
   ipcMain.handle('settings:update', (_e, next: Settings) => {
     const prev = store.getSettings();
+    // 確認先は、変えるときにここで検査する（読めないものは保存しない）
+    if (next.updateSource !== prev.updateSource) {
+      next = { ...next, updateSource: (next.updateSource ?? '').trim() };
+      parseSource(next.updateSource);
+    }
     store.setSettings(next);
     applySettingsSideEffects(prev, next);
     return next;
@@ -943,38 +988,21 @@ function setupIpc(): void {
     return true;
   });
 
-  ipcMain.handle('update:check', () => checkForUpdate());
-  ipcMain.handle('update:open-releases', async (_e, url?: string) => {
-    // 配布元の応答（html_url）由来の値をそのまま開かず、https の github.com 配下のみ許可する。
-    const target = url && isAllowedUpdateUrl(url) ? url : buildLatestReleasePageUrl('Yu5rin', 'CallStack');
-    await shell.openExternal(target);
-    return true;
-  });
-
-  // 手動で「今すぐ更新を確認して準備する」（設定画面のボタンから）
-  ipcMain.handle('update:prepareNow', async () => {
-    const r = await checkForUpdate();
-    if (!r.ok) return { ok: false, error: r.error };
-    if (!r.hasUpdate) return { ok: true, hasUpdate: false as const };
-    if (!isSelfUpdateSupported()) {
-      return { ok: false, error: 'この環境では自動更新に対応していません（開発モード、または Windows 以外）。' };
+  const result = async (op: () => Promise<void>): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      await op();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
     }
-    void prepareUpdateFlow(r);
-    return { ok: true, hasUpdate: true as const, version: r.latest };
-  });
-
-  ipcMain.handle('update:applyNow', () => applyUpdateNow());
-  ipcMain.handle('update:autoState', () => getAutoUpdateState());
-  // 「今すぐ再起動」: 自動入れ替えと同じ条件（文字起こし中も含む）を満たすときだけ適用する
-  ipcMain.handle('update:restartNow', () => {
-    const gate = currentAutoApplyGate();
-    if (!gate.ok) return { ok: false, error: `${gate.message}のため、いま再起動できません。終わると自動で再起動します。` };
-    return applyUpdateNow();
-  });
-  // 「あとで（終了時に更新）」
-  ipcMain.handle('update:postpone', () => postponeAutoUpdate());
-  ipcMain.handle('update:selfStatus', () => getSelfUpdateStatus());
-  ipcMain.handle('update:checkConnection', () => checkConnection());
+  };
+  ipcMain.handle('update:status', () => updater.status());
+  ipcMain.handle('update:check', () => updater.check());
+  ipcMain.handle('update:install', (_e, editVersion: number, discard: boolean) =>
+    result(() => updater.install(editVersion, discard)));
+  ipcMain.handle('update:open-page', () => result(() => updater.openPage()));
+  ipcMain.handle('update:notices', () => updater.notices());
+  ipcMain.on('update:edit-version', (_e, v: number) => updater.setEditVersion(v));
 
   ipcMain.handle('csv:export', async (_e, opts: CsvExportOptions) => {
     const filePath = await showSaveDialogRemembered(
@@ -1178,7 +1206,6 @@ function setupIpc(): void {
   ipcMain.handle('recording:report-state', (_e, recording: boolean, paused: boolean) => {
     lastRecordingState = { recording, paused };
     broadcast('app-event', { type: 'recording:state', recording, paused });
-    evaluateAutoApply();
     return true;
   });
 
@@ -1241,6 +1268,8 @@ function setupIpc(): void {
   }));
 
   ipcMain.handle('vosk:download', async (_e, what: 'engine' | 'engine-legacy' | VoskLiveModel) => {
+    if (updater.isCommitting()) return { ok: false, error: UPDATING_MESSAGE };
+    downloadCount += 1;
     try {
       await downloadVosk(what, (p) => {
         broadcast('app-event', {
@@ -1258,6 +1287,8 @@ function setupIpc(): void {
         type: 'vosk:download', what, step: 'error', receivedBytes: 0, totalBytes: null, error: message,
       });
       return { ok: false, error: message };
+    } finally {
+      downloadCount -= 1;
     }
   });
 
@@ -1384,6 +1415,8 @@ function setupIpc(): void {
   });
 
   ipcMain.handle('transcription:download-model', async (_e, model: WhisperModel) => {
+    if (updater.isCommitting()) return { ok: false, error: UPDATING_MESSAGE };
+    downloadCount += 1;
     try {
       await downloadModel(model, (p) => {
         broadcast('app-event', {
@@ -1416,6 +1449,8 @@ function setupIpc(): void {
         error: message,
       });
       return { ok: false, error: message };
+    } finally {
+      downloadCount -= 1;
     }
   });
 
@@ -1465,6 +1500,8 @@ function setupIpc(): void {
     startTime?: string;      // ISO。省略時はファイルの更新日時
     autoTranscribe: boolean;
   }): Promise<{ ok: true; record: CallRecord } | { ok: false; error: string }> => {
+    if (updater.isCommitting()) return { ok: false, error: UPDATING_MESSAGE };
+    importingCount += 1;
     try {
       const stat = await fs.stat(opts.filePath);
       const s = store.getSettings();
@@ -1511,6 +1548,8 @@ function setupIpc(): void {
       return { ok: true, record: rec };
     } catch (err) {
       return { ok: false, error: (err as Error).message };
+    } finally {
+      importingCount -= 1;
     }
   });
 
@@ -1521,6 +1560,8 @@ function setupIpc(): void {
 
   ipcMain.handle('whisper:download-binary', async (_e, variant?: 'cpu' | 'gpu') => {
     const v = variant ?? 'cpu';
+    if (updater.isCommitting()) return { ok: false, error: UPDATING_MESSAGE };
+    downloadCount += 1;
     try {
       await downloadWhisperBinary((p) => {
         broadcast('app-event', {
@@ -1541,6 +1582,8 @@ function setupIpc(): void {
         type: 'whisperbin:download', step: 'error', variant: v, receivedBytes: 0, totalBytes: null, error: message,
       });
       return { ok: false, error: message };
+    } finally {
+      downloadCount -= 1;
     }
   });
 
@@ -1618,6 +1661,7 @@ function queueTranscription(callId: string, modelOverride?: WhisperModel): void 
   const rec = store.getCall(callId);
   if (!rec || !rec.audio) return;
   if (rec.deletedAt) return;   // ゴミ箱の記録は文字起こししない
+  if (updater.isCommitting()) return;   // 更新の直前。次の起動で「待機中」として拾い直される
   const { recordings } = getDirs();
   const abs = path.join(recordings, rec.audio.path);
   const s = store.getSettings();
@@ -1948,297 +1992,16 @@ function buildWeeklyReport(calls: CallRecord[]): string {
 }
 
 /**
- * 更新のダウンロード→検証→展開までを行い、準備ができたら知らせる。
- * 失敗しても記録・録音には一切影響しない（ログに残すのみ）。
- *
- * @param silent true のとき通知は出さない（autoUpdateEnabled でバックグラウンド準備する場合。
- *   準備ができたことは呼び出し元が改めて通知する）。
- */
-async function prepareUpdateFlow(result: UpdateCheckResult, silent = false): Promise<void> {
-  // 新しい準備を始めるので、以前の「あとで」や予告は無効にする
-  postponedToQuit = false;
-  cancelAutoApplyCountdown(true);
-  broadcast('app-event', { type: 'selfupdate:status', status: 'downloading', version: result.latest });
-  const ok = await prepareUpdate(result, (s) => {
-    broadcast('app-event', {
-      type: 'selfupdate:status',
-      status: s.status,
-      version: result.latest,
-      receivedBytes: s.receivedBytes,
-      totalBytes: s.totalBytes,
-      error: s.error,
-    });
-  });
-  if (!ok) return;
-  if (isAutoInstallActive()) {
-    // 自動入れ替えONなら、準備ができたことの通知ではなく待ち・予告の判定へ進む
-    evaluateAutoApply();
-  } else if (!silent) {
-    notify(
-      `v${result.latest} への更新の準備ができました`,
-      'クリックで再起動して適用します',
-      () => { void offerApplyUpdate(result.latest ?? ''); },
-    );
-  }
-}
-
-// ============ 自動入れ替え（準備ができたら、確認なしで再起動して入れ替える） ============
-// 流れ: 準備完了 → 記録・録音の保存・文字起こしが終わるのを待つ → 30秒の予告（取り消せる）
-//       → 再起動して入れ替え。「あとで」を選ぶと、終了するときに入れ替える（再起動はしない）。
-
-/** 自動入れ替えが有効か（自己更新に対応した環境で、設定がONのとき）。 */
-function isAutoInstallActive(): boolean {
-  return isSelfUpdateSupported() && store.getSettings().autoInstallUpdates !== false;
-}
-
-/** 「あとで（終了時に更新）」を選んだ。準備済みの更新を終了時に入れ替える。 */
-let postponedToQuit = false;
-/** 更新の適用を開始した（再起動するための終了。終了時の適用をもう一度走らせない）。 */
-let updateApplying = false;
-let countdownTimer: NodeJS.Timeout | null = null;
-let countdownVersion: string | null = null;
-let countdownDeadline = 0;
-/** 待ちの状態を定期的に見直すタイマー（イベントの取りこぼし対策。30秒おき）。 */
-let waitPollTimer: NodeJS.Timeout | null = null;
-let waitingReason: AutoApplyBlockReason | null = null;
-
-function currentAutoApplyGate() {
-  return canAutoApply({
-    activeCall: !!getActive(),
-    recording: lastRecordingState.recording,
-    finalizing: finalizingCount > 0,
-    transcriptionBusy: transcriptionQueueLength() > 0,
-  });
-}
-
-function setWaiting(version: string, reason: AutoApplyBlockReason | null): void {
-  if (reason === waitingReason) return;
-  waitingReason = reason;
-  if (reason) {
-    // 理由が変わったときだけ1回ログに残す（30秒ごとの見直しで同じ行が増えないように）
-    logInfo('selfupdate', `v${version} の準備ができたが、${waitingTargetLabel(reason)}が終わるまで再起動を待つ（理由: ${reason}）`);
-  }
-  broadcast('app-event', { type: 'selfupdate:waiting', version, reason });
-}
-
-/** 予告（カウントダウン）を取り消す。broadcastCancel=false は何も予告していないときの空打ち用。 */
-function cancelAutoApplyCountdown(broadcastCancel: boolean): void {
-  if (countdownTimer === null) return;
-  clearTimeout(countdownTimer);
-  countdownTimer = null;
-  countdownVersion = null;
-  logInfo('selfupdate', '再起動の予告を取り消した');
-  if (broadcastCancel) broadcast('app-event', { type: 'selfupdate:restart-cancelled' });
-}
-
-function startAutoApplyCountdown(version: string): void {
-  countdownVersion = version;
-  countdownDeadline = Date.now() + AUTO_RESTART_COUNTDOWN_SEC * 1000;
-  logInfo('selfupdate', `v${version} への更新: ${AUTO_RESTART_COUNTDOWN_SEC}秒後に再起動する`);
-  broadcast('app-event', { type: 'selfupdate:restart-scheduled', version, seconds: AUTO_RESTART_COUNTDOWN_SEC });
-  notify(
-    `v${version} に更新します`,
-    `${AUTO_RESTART_COUNTDOWN_SEC}秒後に再起動します。あとにする場合はウィンドウのお知らせから選べます`,
-    () => showMainWindow(),
-  );
-  countdownTimer = setTimeout(() => {
-    countdownTimer = null;
-    countdownVersion = null;
-    // 満了の瞬間にもう一度確認する（予告中に条件が変わっていたら取り消して待ちに戻る）
-    const gate = currentAutoApplyGate();
-    if (!gate.ok) {
-      broadcast('app-event', { type: 'selfupdate:restart-cancelled' });
-      evaluateAutoApply();
-      return;
-    }
-    void applyUpdateNow().then((r) => {
-      if (!r.ok) {
-        logInfo('selfupdate', `自動入れ替えに失敗: ${r.error ?? ''}`);
-        broadcast('app-event', { type: 'selfupdate:restart-cancelled' });
-      }
-    });
-  }, AUTO_RESTART_COUNTDOWN_SEC * 1000);
-}
-
-/**
- * 自動入れ替えの状態を見直す。準備ができたとき・記録や文字起こしの状態が変わったとき・
- * 30秒おきに呼ばれる。準備済みの更新が無い、OFF、「あとで」選択済み、適用中なら何もしない。
- */
-function evaluateAutoApply(): void {
-  if (updateApplying) return;
-  const self = getSelfUpdateStatus();
-  const active = isAutoInstallActive() && !postponedToQuit && self.status === 'ready' && !!self.version;
-  if (!active) {
-    cancelAutoApplyCountdown(true);
-    if (waitPollTimer !== null) { clearInterval(waitPollTimer); waitPollTimer = null; }
-    if (waitingReason !== null) { waitingReason = null; broadcast('app-event', { type: 'selfupdate:waiting', version: self.version ?? '', reason: null }); }
-    return;
-  }
-  const version = self.version!;
-  if (waitPollTimer === null) waitPollTimer = setInterval(evaluateAutoApply, 30_000);
-
-  const gate = currentAutoApplyGate();
-  if (!gate.ok) {
-    // 予告中に記録が始まった等: 取り消して待ちに戻る
-    cancelAutoApplyCountdown(true);
-    setWaiting(version, gate.reason);
-    return;
-  }
-  setWaiting(version, null);
-  if (countdownTimer === null) startAutoApplyCountdown(version);
-}
-
-/** 「あとで（終了時に更新）」: 予告を取り消し、終了するときに入れ替える。 */
-function postponeAutoUpdate(): boolean {
-  postponedToQuit = true;
-  cancelAutoApplyCountdown(true);
-  if (waitPollTimer !== null) { clearInterval(waitPollTimer); waitPollTimer = null; }
-  logInfo('selfupdate', '「あとで」が選ばれた: アプリの終了時に更新する');
-  broadcast('app-event', { type: 'selfupdate:waiting', version: getSelfUpdateStatus().version ?? '', reason: null });
-  return true;
-}
-
-/** 画面を開いた時点の状態（バナー・設定画面の復元用）。 */
-function getAutoUpdateState(): SelfUpdateAutoState {
-  const version = getSelfUpdateStatus().version;
-  if (countdownTimer !== null) {
-    return { phase: 'countdown', version: countdownVersion, reason: null,
-      secondsLeft: Math.max(0, Math.ceil((countdownDeadline - Date.now()) / 1000)) };
-  }
-  if (postponedToQuit && hasPreparedUpdate()) return { phase: 'postponed', version, reason: null, secondsLeft: null };
-  if (waitingReason !== null) return { phase: 'waiting', version, reason: waitingReason, secondsLeft: null };
-  return { phase: 'idle', version, reason: null, secondsLeft: null };
-}
-
-/**
- * 準備ができた更新を、いま適用してよいか確認するダイアログを出す（U-06/U-06b）。
- * 記録中・録音の保存待ち中は適用できないため、その旨を伝えるだけに倒す
- * （録音を危険に晒さないという、このアプリの一貫した方針）。
- */
-async function offerApplyUpdate(version: string): Promise<void> {
-  if (getActive() || lastRecordingState.recording || finalizingCount > 0) {
-    notify(
-      `v${version} への更新の準備ができています`,
-      '記録・録音の保存が終わったら、設定のボタンから適用できます',
-    );
-    return;
-  }
-  const choice = dialog.showMessageBoxSync({
-    type: 'info',
-    title: 'CallStack',
-    message: `v${version} に更新しますか？`,
-    detail: '再起動してアプリを入れ替えます。',
-    buttons: ['再起動して適用', 'あとで'],
-    defaultId: 0,
-    cancelId: 1,
-  });
-  if (choice === 0) void applyUpdateNow();
-}
-
-/** この起動中に、いちど通知した版をまた通知しない（常駐中の再チェックが同じ版を何度も知らせないため）。 */
-let lastNotifiedUpdateVersion: string | null = null;
-
-/**
- * 更新の確認結果（新しい版がある場合）を受けて、通知〜適用までの導線を出す（U-01/U-05/U-06）。
- * 起動時のチェックと、常駐中の定期的な再チェック（24時間おき）の両方から呼ぶ。
- */
-async function handleUpdateAvailable(result: UpdateCheckResult): Promise<void> {
-  if (!result.latest) return;
-  if (result.latest === lastNotifiedUpdateVersion) {
-    // 自動入れ替えONでは、前回の準備が失敗して止まっているときだけ再チェックのたびにやり直す
-    const st = getSelfUpdateStatus().status;
-    if (!(isAutoInstallActive() && (st === 'error' || st === 'idle'))) return;
-  }
-  lastNotifiedUpdateVersion = result.latest;
-
-  // リリースページの URL は配布元の応答（html_url）から来るため、使う前に検証する。
-  // 応答が差し替えられていても、平文や別ホストへ誘導されないようにする。
-  const releaseUrl = result.url && isAllowedUpdateUrl(result.url) ? result.url : buildLatestReleasePageUrl('Yu5rin', 'CallStack');
-
-  if (!isSelfUpdateSupported()) {
-    // 開発モード・非 Windows では従来どおり通知のみ（リリースページへ誘導するだけ）。
-    notify(
-      `新しいバージョン v${result.latest} があります`,
-      `現在 v${result.current} — クリックでダウンロードページを開く`,
-      () => { void shell.openExternal(releaseUrl); },
-    );
-    return;
-  }
-
-  if (isAutoInstallActive()) {
-    // 自動入れ替え: 通知はせず、すぐ準備を始める。準備ができたら待ち・予告（30秒）へ進み、
-    // 通知は予告の開始時にだけ出す（evaluateAutoApply → startAutoApplyCountdown）。
-    void prepareUpdateFlow(result, true);
-    return;
-  }
-
-  if (store.getSettings().autoUpdateEnabled) {
-    // ON の場合は先にバックグラウンドでダウンロード・検証・展開まで済ませ、
-    // 準備ができたら「クリックで再起動して適用」だけを知らせる。
-    void prepareUpdateFlow(result, true).then(() => {
-      if (getSelfUpdateStatus().status === 'ready') {
-        notify(
-          `更新の準備ができました（v${result.latest}）`,
-          'クリックで再起動して適用します',
-          () => { void offerApplyUpdate(result.latest ?? ''); },
-        );
-      }
-    });
-    return;
-  }
-
-  notify(
-    `新しいバージョン v${result.latest} があります`,
-    'クリックで更新',
-    () => {
-      const choice = dialog.showMessageBoxSync({
-        type: 'info',
-        title: 'CallStack',
-        message: `v${result.latest} に更新しますか？`,
-        detail: 'ダウンロードと確認が済んだらアプリを再起動します。',
-        buttons: ['今すぐ更新', 'リリースページを開く', 'あとで'],
-        defaultId: 0,
-        cancelId: 2,
-      });
-      if (choice === 0) void prepareUpdateFlow(result);
-      else if (choice === 1) void shell.openExternal(releaseUrl);
-    },
-  );
-}
-
-/**
- * 準備済みの更新を適用する。記録中・録音の保存待ち中は拒否し、
- * データを危険に晒さない（このアプリにおける「未保存の作業」の扱い）。
- */
-async function applyUpdateNow(): Promise<{ ok: boolean; error?: string }> {
-  if (getActive()) {
-    return { ok: false, error: '記録が進行中です。記録を終了してから適用してください。' };
-  }
-  if (lastRecordingState.recording || finalizingCount > 0) {
-    return { ok: false, error: '録音の保存が完了するまでお待ちください。' };
-  }
-  try {
-    await applyPreparedUpdate();
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
-  }
-  logInfo('app', 'applying self-update — quitting');
-  updateApplying = true;
-  cancelAutoApplyCountdown(false);
-  if (waitPollTimer !== null) { clearInterval(waitPollTimer); waitPollTimer = null; }
-  markForceQuit();
-  // app.exit ではなく app.quit を使う: before-quit で store.flushSync() が走り、
-  // 各ウィンドウの close/beforeunload でレンダラの自動保存も走る。
-  app.quit();
-  return { ok: true };
-}
-
-/**
  * 録音中にウィンドウを閉じようとしたときの保護。
  * 確認のうえ記録を終了し、録音の保存（finalize）を待ってから終了する。
  */
 function setupSafeShutdown(): void {
   setBeforeCloseHandler(() => {
+    if (updater.isExiting()) return 'close';
+    if (updater.isBusy()) {
+      notify('CallStack', '更新中です。終わるまで終了できません。');
+      return 'prevent';
+    }
     if (shuttingDown) return 'close';
     if (!lastRecordingState.recording && finalizingCount === 0) return 'close';
 
@@ -2449,6 +2212,12 @@ async function main() {
     app.setAppUserModelId('com.callstack.app');
   }
 
+  // 更新の入れ替え中に起動された場合は、知らせてすぐ終わる（exe を掴まないように）
+  if (app.isPackaged && await probeSwapLock(path.dirname(process.execPath))) {
+    app.exit(0);
+    return;
+  }
+
   // 従来の保存先（%APPDATA%\callstack）から exe の隣の data フォルダへ引き継ぐ。
   // 単一起動ロック（Windows では userData 直下に lockfile を作る）より前、store 初期化より前に行う。
   await migrateToDataLocation();
@@ -2476,10 +2245,9 @@ async function main() {
 
   await app.whenReady();
   await ensureAppDirs();
-  // 自動更新で入れ替えた旧フォルダ(.old)から、利用者が resources\whisper に手で置いた
-  // whisper.cpp を引き継ぐ。.old の削除（下の cleanupOldInstallDir）より前、かつ
-  // 文字起こしの自動再開より前に済ませる。
-  await carryOverFromOldInstallDir();
+  // 旧版の更新で残った .old から、利用者が resources\whisper に手で置いた whisper.cpp を引き継ぐ
+  //（文字起こしの自動再開より前に済ませる）
+  await updater.carryOverOld();
   await store.init();
   await applyDefaultModelMigration();
   setupIpc();
@@ -2537,7 +2305,10 @@ async function main() {
   // 元に終了させる（自動再開はしない）。録音断片の回収より先に行う必要がある。
   await recoverStaleActiveCall();
   // 前回終了時に保存されなかった録音断片を回収（進行中の記録は除く）
-  setTimeout(() => { void recoverOrphanRecordings(); }, 3000);
+  setTimeout(() => {
+    finalizingCount += 1;
+    void recoverOrphanRecordings().finally(() => { finalizingCount -= 1; });
+  }, 3000);
 
   // 前回のセッションで待機中・処理中のまま終了した文字起こしを自動再開する
   // （これが無いと記録が「待機中」のまま永久に止まって見える）
@@ -2550,28 +2321,32 @@ async function main() {
     }
   }, 4000);
 
-  // 前回の更新適用で残った .old フォルダがあれば掃除する（失敗しても次回また試みる）
-  setTimeout(() => { void cleanupOldInstallDir(); }, 2000);
+  // 更新の後始末（退避・作業フォルダーの削除、途中で止まった更新の確認）。失敗しても次回また試みる
+  void updater.cleanup();
 
-  // 起動時の更新チェック（既定は通知型。autoUpdateEnabled が ON なら自動で
-  // ダウンロード・検証・展開まで済ませ、適用（再起動）だけユーザー操作にする）
-  if (store.getSettings().checkUpdatesOnStartup) {
-    setTimeout(() => {
-      void checkOnStartup().then((r) => { if (r) void handleUpdateAvailable(r); });
-    }, 5000);
+  if (updatedFrom !== null) {
+    const version = app.getVersion();
+    updater.addNotice({
+      kind: 'success',
+      message: updatedFrom ? `CallStack を ${updatedFrom} から ${version} に更新しました` : `CallStack を ${version} に更新しました`,
+    });
+  }
+  if (updateFailed) {
+    updater.addNotice({ kind: 'error', message: '更新できませんでした。元の版で起動しています。詳しくはログの update.log をご覧ください。' });
   }
 
-  // 常駐中の再チェック（前回の確認から24時間以上経っていたら）。checkUpdatesOnStartup が
-  // ON のときだけ動かす。同じ版を何度も通知しないのは handleUpdateAvailable 側で担保する。
-  setInterval(() => {
-    if (!store.getSettings().checkUpdatesOnStartup) return;
-    void getLastCheckAt().then(async (lastCheckAt) => {
-      const last = lastCheckAt ? new Date(lastCheckAt).getTime() : 0;
-      if (Date.now() - last < 24 * 60 * 60 * 1000) return;
-      const r = await checkOnStartup();
-      if (r) void handleUpdateAvailable(r);
-    });
-  }, 60 * 60 * 1000);
+  // 起動時の更新の確認。見つかってもタイトルバーに知らせるだけで、入れ替えない。
+  // 更新した直後・開発モード・テスト起動では行わない。
+  let lastAutoCheck = Date.now();
+  if (app.isPackaged && !updater.isTestRun) {
+    if (updatedFrom === null) setTimeout(() => { void updater.quietCheck(); }, 5000);
+    // 常駐中は1日1回（起動時の確認と同じ設定に従う）
+    setInterval(() => {
+      if (Date.now() - lastAutoCheck < 24 * 60 * 60 * 1000) return;
+      lastAutoCheck = Date.now();
+      void updater.quietCheck();
+    }, 60 * 60 * 1000);
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -2616,53 +2391,82 @@ app.on('before-quit', () => {
   // 記録中に終了する場合は、次回起動時に終了時刻として使えるよう最終時刻を残す（F15）
   const active = getActive();
   if (active) writeHeartbeat(active.id);
-
-  // 準備済みの更新があれば、終了時に入れ替える（再起動はしない）。書き出しと起動だけで
-  // 終了は待たせない。更新のための終了（applyUpdateNow）ではスクリプトを起動済みなので除く。
-  // 記録中・録音の保存中は終了が中断されうる（確認ダイアログ）ため見送り、次の終了時に回す。
-  if (shouldApplyOnQuit({
-    hasPreparedUpdate: hasPreparedUpdate(),
-    autoInstallActive: isAutoInstallActive(),
-    postponed: postponedToQuit,
-    alreadyApplying: updateApplying || isApplyScriptLaunched(),
-    quietNow: !active && !lastRecordingState.recording && finalizingCount === 0,
-  })) {
-    if (applyPreparedUpdateOnQuit()) updateApplying = true;
-  }
 });
 
 /**
- * 更新の適用モード（--callstack-apply-update=...）。展開済みの新しい版の exe が、旧プロセスの終了を
- * 待ってインストール先の中身を入れ替える（updateApplier.ts）。
- *
- * 通常の起動とはまったく別の経路にする: 単一起動ロック（requestSingleInstanceLock）を取らない
- * （取ると、動いている別のインスタンスに 'second-instance' を飛ばしてしまう）、store を初期化しない
- * （data.json に触れない）、ウィンドウ・トレイ・ショートカットを作らない。終わったら app.exit する。
+ * 更新の適用モード。ダウンロードした版の exe が、本体の終了を待ってインストール先を入れ替える（update/applier.ts）。
+ * 通常の起動とはまったく別の経路: 単一起動ロックを取らない、store を初期化しない（data.json に触れない）、
+ * ウィンドウ・トレイ・ショートカットを作らない。終わったら app.exit する。
  */
-async function runApplyMode(args: ApplyUpdateArgs): Promise<void> {
-  let code = 1;
-  try {
-    const result = await runApplyUpdate(args, {
-      fs: originalFs.promises as unknown as ApplierFs,
-      waitForPidExit: async (pid) => { await waitForPidExit(pid); },
-      sleep: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
-      spawnApp: (exePath, cwd) => {
-        const child = spawn(exePath, [], { detached: true, stdio: 'ignore', cwd });
-        child.on('error', () => {});
-        child.unref();
-      },
-      exeName: path.basename(process.execPath),
-    });
-    code = result.ok ? 0 : 1;
-  } catch (err) {
-    try { originalFs.appendFileSync(args.logFile, `${new Date().toISOString()} apply FAILED: 想定外のエラー: ${(err as Error).message}\n`, 'utf-8'); } catch { /* noop */ }
-  }
+async function runApplyMode(v2: ApplyV2Args | null, legacy: LegacyApplyArgs | null): Promise<void> {
+  const logFile = (v2 ?? legacy)!.logFile;
+  const log = (msg: string): void => appendUpdateLog(logFile, msg);
+  const showBox = async (options: Electron.MessageBoxOptions, timeoutMs: number): Promise<void> => {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), timeoutMs);
+    // 小窓が戻らなくても、起動し直しが止まらないようにする
+    await Promise.race([
+      app.whenReady().then(() => dialog.showMessageBox({ ...options, signal: abort.signal })),
+      new Promise((r) => setTimeout(r, timeoutMs + 5000)),
+    ]).finally(() => clearTimeout(timer));
+  };
+  let noticeOpen = false;
+  const deps: ApplierDeps = {
+    fs: originalFs as unknown as UpdateFs,
+    appVersion: app.getVersion(),
+    exeName: path.basename(process.execPath),
+    log,
+    notifyFailure: (message) => showBox(
+      { type: 'error', title: 'CallStack', message: '更新できませんでした', detail: message, buttons: ['OK'] }, 60_000),
+    onLaunched: () => {
+      if (noticeOpen) return;
+      noticeOpen = true;
+      void showBox({ type: 'info', title: 'CallStack', message: '更新中です。終わると CallStack が起動します', buttons: ['OK'] }, 10_000)
+        .catch(() => {})
+        .finally(() => { noticeOpen = false; });
+    },
+    spawnApp: (exePath, args, cwd) => new Promise((resolve, reject) => {
+      const child = spawn(exePath, args, { detached: true, stdio: 'ignore', cwd });
+      child.once('error', reject);
+      child.once('spawn', () => { child.unref(); resolve(); });
+    }),
+    isPidAlive: (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+      }
+    },
+    acquireLock,
+    connect: (pipe) => new Promise((resolve, reject) => {
+      const socket = net.connect(pipe);
+      const timer = setTimeout(() => { socket.destroy(); reject(new Error('timeout')); }, 30_000);
+      socket.once('error', (err) => { clearTimeout(timer); reject(err); });
+      socket.once('connect', () => { clearTimeout(timer); resolve(socket); });
+    }),
+  };
+
+  let run: ApplierRun | null = null;
+  const onUnexpected = (err: unknown): void => {
+    log(`想定外の例外: ${(err as Error)?.stack ?? String(err)}`);
+    void run?.fail(err).then((mayExit) => { if (mayExit) app.exit(1); });
+  };
+  process.on('uncaughtException', onUnexpected);
+  process.on('unhandledRejection', onUnexpected);
+
+  run = v2 ? createApplierV2(v2, deps) : createLegacyApplier(legacy!, deps);
+  const code = await run.run();
+  log(`適用を終了します（${code}）`);
   // app.quit ではなく app.exit: ウィンドウも store も無く、終了イベント経由の後片付けは不要
   app.exit(code);
 }
 
-if (applyModeArgs) {
-  void runApplyMode(applyModeArgs);
+if (applyV2Args || legacyApplyArgs) {
+  void runApplyMode(applyV2Args, applyV2Args ? null : legacyApplyArgs);
+} else if (hasApplyV2(process.argv)) {
+  // 読めない適用の引数。通常の起動はせずに終わる（本体は子の終了を見て、そのまま動き続ける）
+  app.exit(1);
 } else {
   main().catch((err) => {
     console.error('[main] fatal:', err);

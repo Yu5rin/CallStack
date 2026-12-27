@@ -21,7 +21,7 @@ import type * as NodeFs from 'node:fs';
  * 書き込み確認の呼び出しは dataLocationRunner.ts が行う。
  */
 
-/** exe の隣に作るデータフォルダ名。更新の入れ替え（updateApplier.ts）はこの名前を絶対に動かさない */
+/** exe の隣に作るデータフォルダ名。更新の入れ替え（update/swap.ts）はこの名前を絶対に動かさない */
 export const PORTABLE_DATA_DIR_NAME = 'data';
 
 export type DataLocationMode = 'portable' | 'fallback' | 'default' | 'applier';

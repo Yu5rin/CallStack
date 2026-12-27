@@ -4,11 +4,12 @@ import * as yauzl from 'yauzl';
 /**
  * extractZip が書き込みに使う fs のうち、必要な部分だけを抜き出した最小限の型。
  * 本番では electron の asar パッチが当たっていない `original-fs` を渡す
- * （呼び出し側 selfUpdate.ts のコメント参照）。テストでは素の node:fs を渡せる。
+ * （呼び出し側 update/service.ts のコメント参照）。テストでは素の node:fs を渡せる。
  */
 export interface ExtractFsModule {
   promises: {
     mkdir(dir: string, options: { recursive: true }): Promise<string | undefined>;
+    chmod?(filePath: string, mode: number): Promise<void>;
   };
   createWriteStream(filePath: string): NodeJS.WritableStream;
 }
@@ -19,7 +20,7 @@ export interface ExtractFsModule {
  * extract-zip を使わない理由: extract-zip は内部で node:fs（electron のメインプロセスでは
  * asar 対応パッチが当たっている）を直接使っており、展開先に `*.asar` という名前のファイルが
  * 含まれると「そこから先は asar アーカイブの中身」と誤認されて書き込みに失敗する
- * （"Invalid package" エラー。selfUpdate.ts の解説コメント参照）。
+ * （"Invalid package" エラー。update/service.ts のコメント参照）。
  * この関数は書き込み用の fs を呼び出し側から注入できるようにし、asar パッチの影響を受けない
  * `original-fs` を渡せるようにする。
  *
@@ -120,6 +121,12 @@ async function extractOneEntry(
       readStream.pipe(writeStream);
     });
   });
+
+  // Windows 以外では、実行権が無いと展開した exe を起動できない（更新の試験で使う）
+  const mode = (entry.externalFileAttributes >>> 16) & 0o777;
+  if (process.platform !== 'win32' && (mode & 0o111) !== 0) {
+    await fsModule.promises.chmod?.(targetPath, mode);
+  }
 }
 
 /** POSIX の絶対パス・Windows のドライブレター/UNC パス・NUL バイトを含むエントリ名を拒否する */

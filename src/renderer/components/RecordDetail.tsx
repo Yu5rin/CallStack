@@ -8,6 +8,7 @@ import { formatHMS, toDatetimeLocalValue, fromDatetimeLocalValue, formatDateTime
 import { AudioPlayer, AudioPlayerHandle } from './AudioPlayer';
 import { TranscriptView } from './TranscriptView';
 import { useAutosave } from '../hooks/useAutosave';
+import { bumpEditVersion, registerUnsaved, type UnsavedEntry } from '../utils/unsavedEdits';
 import { toUserMessage } from '../utils/errorMessage';
 
 const inputClass =
@@ -273,6 +274,23 @@ export function RecordDetail({
     if (trimmed) void createAndAddTag(trimmed);
   };
 
+  // 追加しかけのタグは、更新で再起動する前に確かめる
+  const tagEntry = useRef<Omit<UnsavedEntry, 'id'>>(null!);
+  tagEntry.current = {
+    isDirty: () => !readOnly && tagDraft.trim() !== '',
+    save: async () => {
+      await createAndAddTag(tagDraft);
+      autosave.flush();
+    },
+    discard: () => setTagDraft(''),
+  };
+  useEffect(() => registerUnsaved({
+    id: 'tag-draft',
+    isDirty: () => tagEntry.current.isDirty(),
+    save: () => tagEntry.current.save(),
+    discard: () => tagEntry.current.discard(),
+  }), []);
+
   const audioSrc = current.audio ? `app://recordings/${current.audio.path}` : null;
   const transcriptBusy = current.transcriptStatus === 'running' || current.transcriptStatus === 'queued';
 
@@ -501,7 +519,7 @@ export function RecordDetail({
             <div className="relative">
               <input
                 value={tagDraft}
-                onChange={(e) => setTagDraft(e.target.value)}
+                onChange={(e) => { setTagDraft(e.target.value); bumpEditVersion(); }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') { e.preventDefault(); commitTagDraft(); }
                   if (e.key === 'Escape') setTagDraft('');
