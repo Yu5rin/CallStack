@@ -11,3 +11,6 @@ release/
 # haas-gguf の実行ファイル（scripts/build-haas.ps1 で作る）
 resources/haas/*.exe
 resources/haas/haas-gguf
+# nemo-speech の実行ファイル（scripts/build-diar.ps1 で作る）
+resources/diar/*.exe
+resources/diar/nemo-speech

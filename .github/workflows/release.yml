@@ -62,6 +62,19 @@ jobs:
         shell: pwsh
         run: ./scripts/build-haas.ps1
 
+      # 話者識別のエンジン（nemo-speech）。haas-gguf と同じく、ビルド手順が同じならキャッシュを使う
+      - name: Restore nemo-speech
+        id: diar-cache
+        uses: actions/cache@v4
+        with:
+          path: resources/diar/nemo-speech.exe
+          key: nemo-speech-win-x64-${{ hashFiles('scripts/build-diar.ps1') }}
+
+      - name: Build nemo-speech
+        if: steps.diar-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/build-diar.ps1
+
       - name: Build Windows ZIP
         run: npm run dist:win
         env:
@@ -94,7 +107,7 @@ jobs:
           $version = $env:VERSION
           $extract = Join-Path $env:RUNNER_TEMP 'verify'
           Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $extract -Force
-          foreach ($f in @('CallStack.exe', 'callstack-files.json', 'resources/haas/haas-gguf.exe')) {
+          foreach ($f in @('CallStack.exe', 'callstack-files.json', 'resources/haas/haas-gguf.exe', 'resources/diar/nemo-speech.exe')) {
             if (-not (Test-Path -LiteralPath (Join-Path $extract $f))) {
               Write-Error "$f is missing from the ZIP."
               exit 1

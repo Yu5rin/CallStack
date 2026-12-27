@@ -1,0 +1,107 @@
+name: Check nemo-speech
+
+# 話者識別のエンジンが Windows でビルドでき、日本語を含むパスのモデルと音声で
+# 動いて、2人の声を分けられることを確かめる。何も公開しない。
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'scripts/build-diar.ps1'
+      - '.github/workflows/check-diar.yml'
+      - 'src/main/diarize*.ts'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # テストは TypeScript を直接実行するので Node.js 22 が要る
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Build nemo-speech
+        shell: pwsh
+        run: ./scripts/build-diar.ps1
+
+      # 試験用の音声は、Windows 標準の音声合成で英語の2つの声（男女）の会話を作る。
+      # System.Speech は Windows PowerShell で使う。日本語のパスは環境変数で渡す
+      - name: Make a two-speaker WAV
+        shell: powershell
+        env:
+          WORK_DIR: 'C:\追加\作業'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Speech
+          New-Item -ItemType Directory -Force -Path $env:WORK_DIR | Out-Null
+          $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $voices = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'en-*' } | ForEach-Object { $_.VoiceInfo })
+          $voices | ForEach-Object { Write-Host "$($_.Name) ($($_.Gender))" }
+          $a = $voices | Where-Object { $_.Gender -eq 'Male' } | Select-Object -First 1
+          $b = $voices | Where-Object { $_.Gender -eq 'Female' } | Select-Object -First 1
+          if (-not $a -or -not $b) { throw 'two English voices (male and female) are required' }
+          $format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+          $synth.SetOutputToWaveFile((Join-Path $env:WORK_DIR 'talk.wav'), $format)
+          $lines = @(
+            'Good morning. I am calling about the delivery that was scheduled for next Tuesday afternoon.',
+            'Thank you for calling. Let me look up your order. Could you tell me the number on the receipt?',
+            'Sure, it is four seven two nine. I ordered two office chairs and one large wooden desk.',
+            'I found it. The desk is in stock, but one of the chairs will arrive a few days later than planned.',
+            'That is fine. Could you send everything together on Friday, so that I only need to be there once?',
+            'Of course. I have changed the delivery to Friday, and you will receive a confirmation by email today.'
+          )
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            $voice = if ($i % 2 -eq 0) { $a } else { $b }
+            $synth.SelectVoice($voice.Name)
+            $synth.Speak($lines[$i])
+          }
+          $synth.Dispose()
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $exe = (Resolve-Path 'resources/diar/nemo-speech.exe').Path
+
+          & $exe help diarize
+          if ($LASTEXITCODE -ne 0) { throw "help failed: $LASTEXITCODE" }
+
+          $models = 'C:\追加\data\models'
+          New-Item -ItemType Directory -Force -Path $models | Out-Null
+          $model = Join-Path $models 'Nemotron-3-Diarization.q8_0.gguf'
+          $url = 'https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf'
+          curl.exe --fail --location --retry 3 --output $model $url
+          if ($LASTEXITCODE -ne 0) { throw "download failed: $LASTEXITCODE" }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $model).Hash.ToLowerInvariant()
+          if ($sha -ne '08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1') {
+            throw "SHA256 mismatch: $sha"
+          }
+
+          # アプリと同じ呼び方。WAV もモデルも日本語を含むパスの絶対指定にする
+          $wav = 'C:\追加\作業\talk.wav'
+          $out = @(& $exe diarize $wav -m $model --backend cpu --preset v3-offline --format json)
+          $code = $LASTEXITCODE
+          $out | Write-Host
+          if ($code -ne 0) { throw "diarize failed: $code" }
+          $result = ($out -join "`n") | ConvertFrom-Json
+          if ($result.file -cne $wav) { throw "unexpected file in the output: $($result.file)" }
+          $speakers = @($result.segments | ForEach-Object { $_.speaker } | Sort-Object -Unique)
+          if ($speakers.Count -lt 2) { throw "expected 2 or more speakers, got $($speakers.Count)" }
+          Write-Host "segments: $(@($result.segments).Count), speakers: $($speakers.Count)"
+
+      - name: Run unit tests
+        run: |
+          npm ci --ignore-scripts
+          npm test

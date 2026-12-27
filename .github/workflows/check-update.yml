@@ -27,11 +27,12 @@ jobs:
           node-version: '22'
           cache: 'npm'
       - run: npm ci
-      # 文字起こしのエンジンは確認に要らないので、置き場所だけ用意する
+      # 文字起こしと話者識別のエンジンは確認に要らないので、置き場所だけ用意する
       - name: この版と1つ上の版の ZIP を作る
         shell: pwsh
         run: |
           Set-Content resources/haas/haas-gguf.exe 'dummy'
+          Set-Content resources/diar/nemo-speech.exe 'dummy'
           npm run dist:win
           if ($LASTEXITCODE) { exit 1 }
           npm version patch --no-git-tag-version
