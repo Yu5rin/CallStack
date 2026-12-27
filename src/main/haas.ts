@@ -17,6 +17,8 @@ import {
 import {
   clipFileName, createLineReader, encodeWav16kMono, isIllegalInstruction, makeBatches, parseHaasLine, parseWav16kMono,
 } from './haasUtil';
+import { diarize, DiarizeSetup } from './diarize';
+import { assignSpeakers, cutRangesAtChanges, findSpeakerChanges, ProgressStage, SpeakerTurn } from './diarizeUtil';
 import { TranscriptionCancelledError } from './transcriptionErrors';
 
 type CancelToken = { cancelled: boolean; kill: (() => void) | null };
@@ -52,8 +54,8 @@ export async function resolveHaasBin(): Promise<string | null> {
 }
 
 export async function transcribeWithHaas(
-  opts: { audioPath: string; model: WhisperModel },
-  onProgress?: (stage: 'convert' | 'transcribe', percent: number) => void,
+  opts: { audioPath: string; model: WhisperModel; diar?: DiarizeSetup | null },
+  onProgress?: (stage: ProgressStage, percent: number) => void,
   cancelToken?: CancelToken,
 ): Promise<CallTranscript> {
   const bin = await resolveHaasBin();
@@ -74,9 +76,15 @@ export async function transcribeWithHaas(
       throw err;
     }
     throwIfCancelled();
+
+    // 話者の交代で区切り直すため、区切る前に話者を調べる
+    const speakers = opts.diar
+      ? await diarize(opts.diar, wavPath, (p) => onProgress?.('speakers', p), cancelToken)
+      : null;
+    throwIfCancelled();
     onProgress?.('transcribe', 0);
 
-    const clips = await writeClips(wavPath, workDir, throwIfCancelled);
+    const clips = await writeClips(wavPath, workDir, speakers?.turns ?? [], throwIfCancelled);
     await fs.unlink(wavPath).catch(() => {});
 
     const totalSec = clips.reduce((sum, c) => sum + c.seconds, 0);
@@ -100,7 +108,8 @@ export async function transcribeWithHaas(
       language: 'ja',
       model: opts.model,
       createdAt: new Date().toISOString(),
-      segments,
+      segments: speakers ? assignSpeakers(segments, speakers.turns) : segments,
+      speakerNote: speakers?.note,
     };
   } finally {
     await fs.rm(workDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
@@ -108,7 +117,12 @@ export async function transcribeWithHaas(
 }
 
 /** WAV を読み、発話の区切りごとのファイルを workDir に書き出す */
-async function writeClips(wavPath: string, workDir: string, throwIfCancelled: () => void): Promise<Clip[]> {
+async function writeClips(
+  wavPath: string,
+  workDir: string,
+  turns: SpeakerTurn[],
+  throwIfCancelled: () => void,
+): Promise<Clip[]> {
   // サンプルは読み込んだバッファをそのまま参照する（長時間録音でもメモリを増やさない）
   const samples = parseWav16kMono(await fs.readFile(wavPath));
   const db = new Float32Array(frameCount(samples.length));
@@ -118,7 +132,7 @@ async function writeClips(wavPath: string, workDir: string, throwIfCancelled: ()
     computeFrameDb(samples, db, f, Math.min(db.length, f + step));
     await new Promise((resolve) => setImmediate(resolve));
   }
-  const ranges: SampleRange[] = rangesFromFrames(samples, db);
+  const ranges: SampleRange[] = cutRangesAtChanges(rangesFromFrames(samples, db), db, findSpeakerChanges(turns));
   const clips: Clip[] = [];
   for (let i = 0; i < ranges.length; i++) {
     throwIfCancelled();

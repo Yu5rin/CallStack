@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import { CallRecord, CsvExportOptions, getRecordTags, tagsPatch } from '../shared/types';
+import { transcriptPlainText } from '../shared/speakers';
 import { localIso } from './localTime';
 
 const BOM = '﻿';
@@ -97,7 +98,7 @@ export function buildCsv(calls: CallRecord[]): string {
       title: c.title ?? '',
       participants: c.participants?.join(';') ?? '',
       audioPath: c.audio?.path ?? '',
-      transcript: c.transcript?.text ?? '',
+      transcript: c.transcript ? transcriptPlainText(c.transcript) : '',
     };
     lines.push(COLUMNS.map((col) => escapeField((row as Record<string, unknown>)[col.key])).join(','));
   }

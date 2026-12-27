@@ -3,7 +3,10 @@ import {
   Phone, Users, Bookmark, Play, Trash2, FileText, Download, X,
   RefreshCw, Ban, Mic, AudioLines, MoreHorizontal, Check, Loader2, Undo2, AlertTriangle,
 } from 'lucide-react';
-import { CallRecord, Settings, WhisperModel, WHISPER_MODELS, getRecordTags, tagsPatch } from '../../shared/types';
+import {
+  CallRecord, CallTranscript, TranscriptSegment, Settings, WhisperModel, WHISPER_MODELS, getRecordTags, tagsPatch,
+} from '../../shared/types';
+import { renameSpeaker } from '../../shared/speakers';
 import { formatHMS, toDatetimeLocalValue, fromDatetimeLocalValue, formatDateTime } from '../utils/format';
 import { AudioPlayer, AudioPlayerHandle } from './AudioPlayer';
 import { TranscriptView } from './TranscriptView';
@@ -55,7 +58,7 @@ export function RecordDetail({
   const [transcribing, setTranscribing] = useState(false);
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [transcribeModel, setTranscribeModel] = useState<WhisperModel>(settings.transcription.model);
-  const [transcribeProgress, setTranscribeProgress] = useState<{ stage: 'convert' | 'transcribe'; percent: number } | null>(null);
+  const [transcribeProgress, setTranscribeProgress] = useState<{ stage: 'convert' | 'transcribe' | 'speakers'; percent: number } | null>(null);
   const [queuePos, setQueuePos] = useState<number | null>(null);
   const [playSec, setPlaySec] = useState<number | null>(null);
   const [liveLines, setLiveLines] = useState<Array<{ at: number; text: string }>>([]);
@@ -232,13 +235,25 @@ export function RecordDetail({
     void updateMarkers((current.markers ?? []).filter((_, i) => i !== idx));
   };
 
-  const handleEditSegment = async (index: number, text: string) => {
-    if (!current.transcript?.segments) return;
-    const segments = current.transcript.segments.map((s, i) => (i === index ? { ...s, text } : s));
-    const transcript = { ...current.transcript, segments, text: segments.map((s) => s.text).join('\n').trim() };
+  // 本文と話者の直しを続けて保存しても、先の直しが消えないよう、最新の文字起こしを持っておく
+  const transcriptRef = useRef(current.transcript);
+  transcriptRef.current = current.transcript;
+  const updateTranscript = async (change: (t: CallTranscript) => CallTranscript) => {
+    if (!transcriptRef.current) return;
+    const transcript = change(transcriptRef.current);
+    transcriptRef.current = transcript;
+    setCurrent((c) => ({ ...c, transcript }));
     const updated = await window.api.calls.update(current.id, { transcript });
     if (updated) setCurrent(updated);
   };
+  const changeSegment = (index: number, patch: Partial<TranscriptSegment>) => updateTranscript((t) => {
+    const segments = (t.segments ?? []).map((s, i) => (i === index ? { ...s, ...patch } : s));
+    return { ...t, segments, text: segments.map((s) => s.text).join('\n').trim() };
+  });
+  // 名前の候補は、会議なら参加者、通話なら連絡先
+  const nameSuggestions = isMeeting
+    ? participants.split(/[、,]/).map((p) => p.trim()).filter(Boolean)
+    : contactName.trim() ? [contactName.trim()] : [];
 
   // ============ タグの追加・新規作成 ============
   const existingTagNames = settings.tags.map((t) => t.name);
@@ -648,7 +663,7 @@ export function RecordDetail({
                 {transcribing && !transcriptBusy && <span className="text-xs text-ink-mute">開始しています…</span>}
                 {current.transcriptStatus === 'running' && (
                   <span className="text-xs font-medium text-accent-ink">
-                    {transcribeProgress === null ? '準備中…' : transcribeProgress.stage === 'convert' ? '音声を変換中…' : `文字起こし中 ${transcribeProgress.percent}%`}
+                    {transcribeProgress === null ? '準備中…' : transcribeProgress.stage === 'convert' ? '音声を変換中…' : transcribeProgress.stage === 'speakers' ? `話者を分けています… ${transcribeProgress.percent}%` : `文字起こし中 ${transcribeProgress.percent}%`}
                   </span>
                 )}
                 {current.transcriptStatus === 'queued' && (
@@ -700,7 +715,10 @@ export function RecordDetail({
             transcript={current.transcript}
             currentSec={playSec}
             onSeek={(t) => playerRef.current?.seekTo(Math.max(0, t - settings.transcriptSeekOffsetSec))}
-            onEditSegment={readOnly ? undefined : (i, text) => void handleEditSegment(i, text)}
+            onEditSegment={readOnly ? undefined : (i, text) => changeSegment(i, { text })}
+            onRenameSpeaker={readOnly ? undefined : (n, name) => updateTranscript((t) => renameSpeaker(t, n, name))}
+            onChangeSpeaker={readOnly ? undefined : (i, speaker) => changeSegment(i, { speaker })}
+            nameSuggestions={nameSuggestions}
           />
         </div>
       ) : !current.endTime && !readOnly ? (

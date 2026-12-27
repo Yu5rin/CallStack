@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Pencil, X, LocateFixed } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Pencil, X, LocateFixed, UserRound } from 'lucide-react';
 import { CallTranscript } from '../../shared/types';
+import { speakerIds, speakerName } from '../../shared/speakers';
 import { formatHMS } from '../utils/format';
 import { bumpEditVersion, registerUnsaved } from '../utils/unsavedEdits';
 
@@ -9,13 +10,25 @@ interface Props {
   onSeek?: (sec: number) => void;
   /** セグメントのテキスト修正（whisper の誤認識をその場で直す） */
   onEditSegment?: (index: number, text: string) => void | Promise<void>;
+  /** 話者の改名。その記録の同じ話者すべてに効く。空文字で「話者N」に戻す */
+  onRenameSpeaker?: (speaker: number, name: string) => void | Promise<void>;
+  /** 1行だけ話者を変える */
+  onChangeSpeaker?: (index: number, speaker: number) => void | Promise<void>;
+  /** 改名の候補（参加者や連絡先） */
+  nameSuggestions?: string[];
   /** 再生位置（秒）。指定すると該当セグメントをハイライトし自動追従する */
   currentSec?: number | null;
   /** ルート要素の追加クラス（min-h-0 flex-1 などレイアウト指定用） */
   className?: string;
 }
 
-export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec = null, className = '' }: Props) {
+/** 話者の名前の色。足りなければ繰り返す（見分けは名前で付く） */
+const SPEAKER_COLORS = ['text-accent-ink', 'text-meeting', 'text-pending', 'text-ok'];
+
+export function TranscriptView({
+  transcript, onSeek, onEditSegment, onRenameSpeaker, onChangeSpeaker, nameSuggestions = [],
+  currentSec = null, className = '',
+}: Props) {
   const [editIdx, setEditIdx] = useState<number | null>(null);
   const [draft, setDraft] = useState('');
   // 自動追従: ユーザーが自分でスクロールしたら解除し、ボタンで復帰できる（Teams 風）
@@ -24,7 +37,35 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
   const activeRef = useRef<HTMLDivElement | null>(null);
   const progScrollUntil = useRef(0);
 
+  // 改名中の見出し（行の番号で持つ）と、話者を選び直している行
+  const [rename, setRename] = useState<{ row: number; speaker: number; draft: string } | null>(null);
+  const [pickIdx, setPickIdx] = useState<number | null>(null);
+
   const segments = transcript?.segments ?? [];
+  const speakers = speakerIds(segments);
+  const multi = speakers.length >= 2;
+
+  // 文字起こしをやり直したら、直しかけは捨てる
+  useEffect(() => {
+    setRename(null);
+    setPickIdx(null);
+  }, [transcript?.createdAt]);
+
+  const renameRef = useRef({ rename, transcript, onRenameSpeaker });
+  renameRef.current = { rename, transcript, onRenameSpeaker };
+  useEffect(() => registerUnsaved({
+    id: 'transcript-speaker-name',
+    isDirty: () => {
+      const { rename: r, transcript: t } = renameRef.current;
+      return !!r && r.draft.trim() !== (t?.speakerNames?.[String(r.speaker)] ?? '');
+    },
+    save: async () => {
+      const { rename: r, onRenameSpeaker: save } = renameRef.current;
+      if (r && save) await save(r.speaker, r.draft.trim());
+      setRename(null);
+    },
+    discard: () => setRename(null),
+  }), []);
 
   // 直しかけの行は、更新で再起動する前に確かめる
   const editRef = useRef({ editIdx, draft, segments, onEditSegment });
@@ -85,6 +126,13 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
     setEditIdx(i);
     setDraft(text);
   };
+  const commitRename = () => {
+    if (rename && onRenameSpeaker && rename.draft.trim() !== (transcript.speakerNames?.[String(rename.speaker)] ?? '')) {
+      void onRenameSpeaker(rename.speaker, rename.draft.trim());
+    }
+    setRename(null);
+  };
+  const colorOf = (speaker: number) => SPEAKER_COLORS[speakers.indexOf(speaker) % SPEAKER_COLORS.length];
   const commitEdit = () => {
     if (editIdx !== null && onEditSegment) {
       const text = draft.trim();
@@ -100,6 +148,8 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
         {onEditSegment && segments.length > 0 && (
           <span className="ml-2 text-ink-mute">— 各行の鉛筆アイコンで誤認識を修正できます</span>
         )}
+        {multi && onRenameSpeaker && <span className="ml-2">— 話者の名前を押すと改名できます</span>}
+        {transcript.speakerNote && <div className="mt-1">{transcript.speakerNote}</div>}
       </div>
       {segments.length > 0 ? (
         <div
@@ -109,9 +159,60 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
         >
           {segments.map((s, i) => {
             const isActive = i === activeIdx;
+            // 同じ話者が続く行では、名前を繰り返さない
+            const heading = multi && s.speaker !== undefined && s.speaker !== segments[i - 1]?.speaker
+              ? s.speaker
+              : null;
             return (
+              <Fragment key={i}>
+              {heading !== null && (
+                <div className={`px-1.5 pb-0.5 text-xs font-medium ${i > 0 ? 'mt-2' : ''}`}>
+                  {rename?.row === i ? (
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        autoFocus
+                        value={rename.draft}
+                        onChange={(e) => { setRename({ ...rename, draft: e.target.value }); bumpEditVersion(); }}
+                        onKeyDown={(e) => {
+                          // 日本語入力の確定の Enter では保存しない
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); commitRename(); }
+                          if (e.key === 'Escape') setRename(null);
+                        }}
+                        list="transcript-speaker-suggestions"
+                        placeholder={`話者${heading}`}
+                        aria-label="話者の名前"
+                        className="w-48 rounded border border-accent/40 bg-surface px-2 py-0.5 text-sm font-normal text-ink"
+                      />
+                      <button
+                        onClick={commitRename}
+                        className="rounded bg-accent px-2 py-0.5 text-xs font-medium text-on-accent hover:bg-accent/90"
+                        title="保存 (Enter)"
+                      >
+                        保存
+                      </button>
+                      <button
+                        onClick={() => setRename(null)}
+                        className="rounded px-1.5 py-0.5 text-xs text-ink-mute hover:bg-surface"
+                        title="キャンセル (Esc)"
+                      >
+                        <X size={12} />
+                      </button>
+                      <span className="font-normal text-ink-mute">同じ話者のすべての行に反映します。空にすると「話者{heading}」に戻ります</span>
+                    </span>
+                  ) : onRenameSpeaker ? (
+                    <button
+                      onClick={() => setRename({ row: i, speaker: heading, draft: transcript.speakerNames?.[String(heading)] ?? '' })}
+                      className={`max-w-full break-all rounded text-left hover:underline ${colorOf(heading)}`}
+                      title="話者の名前を変える"
+                    >
+                      {speakerName(transcript, heading)}
+                    </button>
+                  ) : (
+                    <span className={`break-all ${colorOf(heading)}`}>{speakerName(transcript, heading)}</span>
+                  )}
+                </div>
+              )}
               <div
-                key={i}
                 ref={isActive ? activeRef : undefined}
                 className={`group flex gap-3 rounded px-1.5 py-1 transition-colors ${
                   isActive
@@ -167,6 +268,17 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
                     >
                       {s.text}
                     </span>
+                    {multi && onChangeSpeaker && (
+                      <button
+                        onClick={() => setPickIdx(pickIdx === i ? null : i)}
+                        className="shrink-0 rounded px-1 text-xs text-ink-mute opacity-0 hover:text-accent-ink focus:opacity-100 group-hover:opacity-100 aria-expanded:opacity-100"
+                        title="この行の話者を変える"
+                        aria-label="この行の話者を変える"
+                        aria-expanded={pickIdx === i}
+                      >
+                        <UserRound size={12} />
+                      </button>
+                    )}
                     {onEditSegment && (
                       <button
                         onClick={() => startEdit(i, s.text)}
@@ -179,8 +291,45 @@ export function TranscriptView({ transcript, onSeek, onEditSegment, currentSec =
                   </>
                 )}
               </div>
+              {pickIdx === i && multi && onChangeSpeaker && (
+                <div
+                  role="group"
+                  aria-label="この行の話者"
+                  onKeyDown={(e) => { if (e.key === 'Escape') setPickIdx(null); }}
+                  className="mb-1 ml-1.5 flex flex-wrap items-center gap-1.5 text-xs"
+                >
+                  <span className="text-ink-mute">この行の話者:</span>
+                  {speakers.map((n) => (
+                    <button
+                      key={n}
+                      autoFocus={n === (s.speaker ?? speakers[0])}
+                      aria-pressed={n === s.speaker}
+                      onClick={() => {
+                        if (n !== s.speaker) void onChangeSpeaker(i, n);
+                        setPickIdx(null);
+                      }}
+                      className={`max-w-full break-all rounded-md border px-2 py-0.5 ${
+                        n === s.speaker ? 'border-accent bg-accent-soft' : 'border-rule bg-surface hover:bg-accent-soft'
+                      } ${colorOf(n)}`}
+                    >
+                      {speakerName(transcript, n)}
+                    </button>
+                  ))}
+                  <button
+                    onClick={() => setPickIdx(null)}
+                    className="rounded px-1.5 py-0.5 text-ink-mute hover:bg-surface"
+                    title="閉じる (Esc)"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+              </Fragment>
             );
           })}
+          <datalist id="transcript-speaker-suggestions">
+            {nameSuggestions.map((n) => <option key={n} value={n} />)}
+          </datalist>
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto rounded-md border border-rule bg-paper p-3 text-sm text-ink whitespace-pre-wrap">

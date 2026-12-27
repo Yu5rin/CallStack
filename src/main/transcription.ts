@@ -11,6 +11,8 @@ import { isHaasModel } from '../shared/types';
 import { HAAS_MISSING_MESSAGE, resolveHaasBin, transcribeWithHaas } from './haas';
 import { TranscriptionCancelledError } from './transcriptionErrors';
 import { buildWhisperRun } from './whisperArgs';
+import { diarize, prepareDiarize } from './diarize';
+import { assignSpeakers, ProgressStage, SpeakerPlan } from './diarizeUtil';
 
 export { TranscriptionCancelledError };
 
@@ -22,6 +24,8 @@ export interface TranscribeOptions {
   prompt?: string;
   /** GPU (CUDA) 版バイナリを使用する（隠しオプション） */
   useGpu?: boolean;
+  /** 話者を分ける（モデルが無ければ何もしない） */
+  speakers?: boolean;
 }
 
 export class WhisperMissingError extends Error {
@@ -92,20 +96,23 @@ async function resolveWhisperBin(useGpu = false): Promise<string> {
   }
 }
 
-export type TranscribeStage = 'convert' | 'transcribe';
+export type TranscribeStage = ProgressStage;
 
 export async function transcribe(
   opts: TranscribeOptions,
-  onProgress?: (stage: TranscribeStage, percent: number) => void,
+  onProgress?: (stage: TranscribeStage, percent: number, plan: SpeakerPlan) => void,
   cancelToken?: { cancelled: boolean; kill: (() => void) | null },
 ): Promise<CallTranscript> {
   if (!(await isModelDownloaded(opts.model))) {
     throw new Error(modelMissingMessage(opts.model));
   }
+  const diar = await prepareDiarize(!!opts.speakers);
   // Haas-ja は日本語専用。言語・用語ヒント・GPU の指定は使わない
   if (isHaasModel(opts.model)) {
-    return transcribeWithHaas(opts, onProgress, cancelToken);
+    const plan: SpeakerPlan = diar?.engine ? 'before' : 'none';
+    return transcribeWithHaas({ ...opts, diar }, (stage, p) => onProgress?.(stage, p, plan), cancelToken);
   }
+  const plan: SpeakerPlan = diar?.engine ? 'after' : 'none';
   const bin = await resolveWhisperBin(opts.useGpu);
   const modelPath = getModelPath(opts.model);
   // whisper-cli には相対パスで渡すため、作業ファイルはモデルと同じ data フォルダに置く
@@ -117,17 +124,17 @@ export async function transcribe(
   const wavPath = baseTmp + '.wav';
   const outBase = baseTmp;
 
-  onProgress?.('convert', 0);
+  onProgress?.('convert', 0, plan);
   // キャンセルは変換中の ffmpeg にも届く（kill フックを共有）
   await convertMp3ToWav16k(opts.audioPath, wavPath, cancelToken);
   if (cancelToken?.cancelled) {
     await fs.unlink(wavPath).catch(() => {});
     throw new TranscriptionCancelledError();
   }
-  onProgress?.('transcribe', 0);
+  onProgress?.('transcribe', 0, plan);
 
   try {
-    await runWhisper(bin, modelPath, wavPath, outBase, opts.language, opts.prompt, (p) => onProgress?.('transcribe', p), cancelToken);
+    await runWhisper(bin, modelPath, wavPath, outBase, opts.language, opts.prompt, (p) => onProgress?.('transcribe', p, plan), cancelToken);
     const jsonPath = `${outBase}.json`;
     const raw = await fs.readFile(jsonPath, 'utf-8');
     const parsed = JSON.parse(raw) as WhisperJson;
@@ -137,12 +144,17 @@ export async function transcribe(
       text: (s.text ?? '').trim(),
     }));
     const text = segments.map((s) => s.text).join('\n').trim();
+    // 認識の速さを変えないよう、話者は認識の後で調べる
+    const speakers = diar
+      ? await diarize(diar, wavPath, (p) => onProgress?.('speakers', p, plan), cancelToken)
+      : null;
     return {
       text,
       language: opts.language === 'auto' ? (parsed.result?.language ?? '') : opts.language,
       model: opts.model,
       createdAt: new Date().toISOString(),
-      segments,
+      segments: speakers ? assignSpeakers(segments, speakers.turns) : segments,
+      speakerNote: speakers?.note,
     };
   } finally {
     await fs.unlink(wavPath).catch(() => {});
@@ -244,7 +256,7 @@ interface WhisperJson {
 type Job = { callId: string; opts: TranscribeOptions };
 type JobHandlers = {
   onStart: (callId: string) => void;
-  onProgress: (callId: string, stage: TranscribeStage, percent: number) => void;
+  onProgress: (callId: string, stage: TranscribeStage, percent: number, plan: SpeakerPlan) => void;
   onDone: (callId: string, t: CallTranscript) => void;
   onCancelled: (callId: string) => void;
   onError: (callId: string, err: Error) => void;
@@ -310,7 +322,7 @@ async function pump(): Promise<void> {
       currentJob = { callId: job.callId, token };
       handlers?.onStart(job.callId);
       try {
-        const t = await transcribe(job.opts, (stage, p) => handlers?.onProgress(job.callId, stage, p), token);
+        const t = await transcribe(job.opts, (stage, p, plan) => handlers?.onProgress(job.callId, stage, p, plan), token);
         handlers?.onDone(job.callId, t);
       } catch (err) {
         if (err instanceof TranscriptionCancelledError || token.cancelled) {

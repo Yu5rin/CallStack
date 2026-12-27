@@ -27,8 +27,7 @@ const MODEL_CHECKS: Partial<Record<WhisperModel, { bytes: number; sha256: string
   },
 };
 
-async function verifyDownload(model: WhisperModel, file: string): Promise<void> {
-  const expected = MODEL_CHECKS[model];
+async function verifyDownload(expected: { bytes: number; sha256: string } | undefined, file: string): Promise<void> {
   if (!expected) return;
   const fail = (): never => {
     throw new Error('ダウンロードしたモデルが壊れているか、想定と異なります。もう一度ダウンロードしてください');
@@ -95,7 +94,7 @@ export async function downloadModel(
   for (const url of urls) {
     try {
       await downloadTo(url, tmp, onProgress);
-      await verifyDownload(model, tmp);
+      await verifyDownload(MODEL_CHECKS[model], tmp);
       await fs.rename(tmp, target);
       return;
     } catch (err) {
@@ -109,4 +108,40 @@ export async function downloadModel(
       ? '\nKotoba-Whisper の ggml が入手できない場合は、ggml-kotoba-whisper-v2.0.bin を手動で models フォルダに配置してください。'
       : ''),
   );
+}
+
+// ============ 話者識別のモデル ============
+// 文字起こしのモデル（WhisperModel）とは別に扱う。置き場所と照合のしかたは同じ。
+
+const DIAR_MODEL = {
+  file: 'Nemotron-3-Diarization.q8_0.gguf',
+  url: 'https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf',
+  bytes: 107012128,
+  sha256: '08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1',
+};
+
+export function getDiarModelPath(): string {
+  return path.join(getDirs().models, DIAR_MODEL.file);
+}
+
+export async function isDiarModelDownloaded(): Promise<boolean> {
+  try {
+    return (await fs.stat(getDiarModelPath())).size === DIAR_MODEL.bytes;
+  } catch {
+    return false;
+  }
+}
+
+export async function downloadDiarModel(onProgress: (p: DownloadProgress) => void): Promise<void> {
+  const target = getDiarModelPath();
+  const tmp = target + '.part';
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  try {
+    await downloadTo(DIAR_MODEL.url, tmp, onProgress);
+    await verifyDownload(DIAR_MODEL, tmp);
+    await fs.rename(tmp, target);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw new Error(`モデルのダウンロードに失敗しました (${(err as Error).message})。`);
+  }
 }

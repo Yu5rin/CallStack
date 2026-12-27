@@ -189,6 +189,11 @@ const api = {
     deleteModel: (model: WhisperModel): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('transcription:delete-model', model),
   },
+  diarization: {
+    status: (): Promise<{ downloaded: boolean; engine: boolean }> => ipcRenderer.invoke('diar:status'),
+    downloadModel: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('diar:download-model'),
+    deleteModel: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('diar:delete-model'),
+  },
   retention: {
     runNow: (): Promise<number> => ipcRenderer.invoke('retention:run-now'),
   },

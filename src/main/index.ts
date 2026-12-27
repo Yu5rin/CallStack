@@ -47,12 +47,18 @@ import { registerAppProtocol, registerAppProtocolPrivilege } from './protocol';
 import * as recording from './recording';
 import { convertWebmToMp3, probeDurationSec } from './ffmpeg';
 import {
-  enqueue as enqueueTranscription, cancel as cancelTranscription,
+  enqueue as enqueueTranscription, cancel as cancelTranscription, type TranscribeStage,
   setQueueHandlers, WhisperMissingError, checkSetup as checkTranscriptionSetup,
   queueLength as transcriptionQueueLength, shutdownQueue as shutdownTranscription,
   isActive as isTranscriptionActive,
 } from './transcription';
-import { downloadModel, isModelDownloaded, getModelPath } from './whisperModels';
+import {
+  downloadModel, isModelDownloaded, getModelPath,
+  downloadDiarModel, isDiarModelDownloaded, getDiarModelPath,
+} from './whisperModels';
+import { resolveDiarBin } from './diarize';
+import { overallProgress } from './diarizeUtil';
+import { segmentLine, transcriptPlainText } from '../shared/speakers';
 import { scheduleDailyCleanup, stopDailyCleanup, cleanupExpiredRecordings } from './retention';
 import { localDate } from './localTime';
 import { getLogPath, logInfo } from './log';
@@ -1492,6 +1498,41 @@ function setupIpc(): void {
     }
   });
 
+  // ============ 話者識別のモデル ============
+  ipcMain.handle('diar:status', async () => ({
+    downloaded: await isDiarModelDownloaded(),
+    engine: (await resolveDiarBin()) !== null,
+  }));
+
+  ipcMain.handle('diar:download-model', async () => {
+    if (updater.isCommitting()) return { ok: false, error: UPDATING_MESSAGE };
+    downloadCount += 1;
+    const send = (receivedBytes: number, totalBytes: number | null, done: boolean, error?: string): void => {
+      broadcast('app-event', { type: 'diar:download', receivedBytes, totalBytes, done, error });
+    };
+    try {
+      await downloadDiarModel((p) => send(p.receivedBytes, p.totalBytes, false));
+      send(0, null, true);
+      return { ok: true };
+    } catch (err) {
+      const message = (err as Error).message;
+      send(0, null, true, message);
+      return { ok: false, error: message };
+    } finally {
+      downloadCount -= 1;
+    }
+  });
+
+  ipcMain.handle('diar:delete-model', async () => {
+    try {
+      await fs.unlink(getDiarModelPath());
+      logInfo('model', 'deleted diarization');
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
   // ============ 音声ファイルの取り込み ============
   // 音声ファイルを選択（開始ダイアログの「参照」用）
   ipcMain.handle('audio:pick', async (): Promise<
@@ -1696,6 +1737,7 @@ function queueTranscription(callId: string, modelOverride?: WhisperModel): void 
     language: s.transcription.language,
     prompt: s.transcription.prompt,
     useGpu: s.transcription.useGpu ?? false,
+    speakers: s.transcription.speakers !== false,
   });
   updatePowerBlocker();
   // 実行中ジョブがあればその進捗込みで、なければ待機数のみサマリーを更新
@@ -1729,10 +1771,10 @@ function buildTranscriptText(rec: CallRecord, withTimestamps: boolean): string {
   lines.push('');
   if (withTimestamps && t.segments && t.segments.length > 0) {
     for (const s of t.segments) {
-      lines.push(`[${formatHMS(Math.floor(s.start))}] ${s.text}`);
+      lines.push(`[${formatHMS(Math.floor(s.start))}] ${segmentLine(t, s)}`);
     }
   } else {
-    lines.push(t.text);
+    lines.push(...transcriptPlainText(t).split('\n'));
   }
   lines.push('');
   return lines.join('\r\n');
@@ -1772,7 +1814,7 @@ function buildMinutesMd(rec: CallRecord): string {
     const segments = rec.transcript.segments ?? [];
     if (segments.length > 0) {
       for (const s of segments) {
-        lines.push(`\`${formatHMS(Math.floor(s.start))}\` ${s.text}`);
+        lines.push(`\`${formatHMS(Math.floor(s.start))}\` ${segmentLine(rec.transcript, s)}`);
       }
     } else {
       lines.push(rec.transcript.text);
@@ -1803,7 +1845,7 @@ function setTranscriptStatus(
 // 1%単位の進捗と推定残り時間を全ウィンドウへ配信する。
 interface JobProgress {
   callId: string;
-  stage: 'convert' | 'transcribe';
+  stage: TranscribeStage;
   startedAt: number;
   lastTickAt: number;
   lastTickPercent: number;
@@ -1890,10 +1932,12 @@ function setupTranscriptionHandlers(): void {
       startProgressTicker();
       broadcastTranscriptionProgress();
     },
-    onProgress: (callId, stage, percent) => {
-      // 全体進捗: 変換フェーズを 0-2%、whisper 実行を 2-100% に割り当てる
-      const overall = stage === 'convert' ? 2 : Math.min(100, 2 + percent * 0.98);
+    onProgress: (callId, stage, percent, plan) => {
+      // 全体進捗: 変換を 0-2%、残りを認識と話者の区別（分けるときだけ）に割り当てる
+      const overall = overallProgress(stage, percent, plan);
       if (jobProgress?.callId === callId) {
+        // 段階が変わったら、前の段階の速さは使わない
+        if (jobProgress.stage !== stage) jobProgress.rate = null;
         const now = Date.now();
         const dt = (now - jobProgress.lastTickAt) / 1000;
         if (overall > jobProgress.lastTickPercent && dt > 0.5) {

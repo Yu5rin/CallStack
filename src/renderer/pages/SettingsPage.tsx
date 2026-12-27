@@ -6,7 +6,7 @@ import {
 import {
   SlidersHorizontal, Mic, FileText, Video, Keyboard, Tag, Database, Info,
   Download, RefreshCw, FolderOpen, CircleCheck, AlertTriangle, Volume2, AudioLines,
-  Plus, X, ChevronUp, ChevronDown, Search,
+  Plus, X, ChevronUp, ChevronDown, Search, Trash2,
 } from 'lucide-react';
 import { ShortcutInput } from '../components/ShortcutInput';
 import { AudioDeviceSelect } from '../components/AudioDeviceSelect';
@@ -210,6 +210,93 @@ function WhisperSetup({
       {dlError && (
         <div className="mt-2 whitespace-pre-wrap text-xs text-danger">{dlError}</div>
       )}
+    </div>
+  );
+}
+
+/** 話者識別の入り切りと、モデルのダウンロード・削除 */
+function SpeakerSetup({ enabled, onToggle }: { enabled: boolean; onToggle: (v: boolean) => void }) {
+  const [status, setStatus] = useState<{ downloaded: boolean; engine: boolean } | null>(null);
+  const [progress, setProgress] = useState<{ rec: number; total: number | null } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = () => { void window.api.diarization.status().then(setStatus).catch(() => {}); };
+
+  useEffect(() => {
+    refresh();
+    return window.api.onEvent((e: AppEvent) => {
+      if (e.type !== 'diar:download') return;
+      if (!e.done) {
+        setProgress({ rec: e.receivedBytes, total: e.totalBytes });
+        return;
+      }
+      setProgress(null);
+      if (e.error) setError(toUserMessage(e.error, 'ダウンロードに失敗しました'));
+      refresh();
+    });
+  }, []);
+
+  const download = async () => {
+    setError(null);
+    setProgress({ rec: 0, total: null });
+    const r = await window.api.diarization.downloadModel();
+    if (!r.ok) {
+      setProgress(null);
+      setError(toUserMessage(r.error, 'ダウンロードに失敗しました'));
+    }
+  };
+  const remove = async () => {
+    if (!window.confirm('話者を分けるモデルを削除しますか？（再ダウンロードすれば再び使えます）')) return;
+    const r = await window.api.diarization.deleteModel();
+    if (!r.ok) setError(toUserMessage(r.error, '削除に失敗しました'));
+    refresh();
+  };
+
+  const pct = progress?.total ? Math.round((progress.rec / progress.total) * 100) : null;
+
+  return (
+    <div className="rounded-md border border-rule bg-paper p-3">
+      <div className="flex flex-wrap items-center gap-2 text-sm text-ink">
+        <Switch id="swSpeakers" checked={enabled} onChange={onToggle} />
+        <label htmlFor="swSpeakers" className="cursor-pointer">録音後の文字起こしで話者を分ける</label>
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        {status?.downloaded ? (
+          <>
+            <span className="inline-flex items-center gap-1 text-xs text-ok">
+              <CircleCheck size={13} />モデルはダウンロード済み
+            </span>
+            <button
+              onClick={remove}
+              className="rounded p-1 text-ink-mute hover:bg-danger-soft hover:text-danger"
+              title="モデルファイルを削除してディスクを空ける"
+              aria-label="話者を分けるモデルを削除"
+            >
+              <Trash2 size={13} />
+            </button>
+          </>
+        ) : status ? (
+          <>
+            <span className="inline-flex items-center gap-1 text-xs text-ink-mute">
+              <AlertTriangle size={13} />モデルが未ダウンロードです（このままでは話者は分けません）
+            </span>
+            <button
+              onClick={download}
+              disabled={progress !== null}
+              className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90 disabled:opacity-50"
+            >
+              {progress ? 'ダウンロード中…' : <><Download size={12} className="mr-1 inline align-[-1px]" />モデルをダウンロード（約102MB）</>}
+            </button>
+            {pct !== null && <span className="text-xs text-ink-mute">ダウンロード中 {pct}%</span>}
+          </>
+        ) : (
+          <span className="text-xs text-ink-mute">確認中…</span>
+        )}
+      </div>
+      {status && !status.engine && (
+        <div className="mt-2 text-xs text-danger">話者を分けるエンジンが見つかりません。アプリを入れ直してください。</div>
+      )}
+      {error && <div className="mt-2 whitespace-pre-wrap text-xs text-danger">{error}</div>}
     </div>
   );
 }
@@ -1369,6 +1456,24 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
                     { value: 'ja', label: '日本語' },
                     { value: 'en', label: '英語' },
                   ]}
+                />
+              ),
+            },
+          ],
+        },
+        {
+          heading: '話者の区別',
+          rows: [
+            {
+              id: 'speakers',
+              label: '話者を分ける',
+              description: '録音後の文字起こしに、誰が話したかを付けます（ライブ文字起こしには付きません）',
+              keywords: ['話者', '識別', '分ける', '誰が', 'ダウンロード', 'モデル'],
+              full: true,
+              render: () => (
+                <SpeakerSetup
+                  enabled={draft.transcription.speakers !== false}
+                  onToggle={(v) => updateTranscription({ speakers: v })}
                 />
               ),
             },

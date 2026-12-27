@@ -27,6 +27,8 @@ export interface TranscriptSegment {
   start: number;          // seconds
   end: number;
   text: string;
+  /** 話者の番号（1始まり。最初に話した順）。分けていない行には無い */
+  speaker?: number;
 }
 
 export interface CallTranscript {
@@ -35,6 +37,10 @@ export interface CallTranscript {
   model: string;
   createdAt: string;
   segments?: TranscriptSegment[];
+  /** 話者の番号 → 付けた名前 */
+  speakerNames?: Record<string, string>;
+  /** 話者を分けられなかったときの理由 */
+  speakerNote?: string;
 }
 
 export type TranscriptStatus = 'none' | 'queued' | 'running' | 'done' | 'error';
@@ -141,6 +147,8 @@ export interface TranscriptionSettings {
   prompt: string;
   /** GPU (CUDA) 版 whisper を使用する（隠しコマンドで解放される上級者向けオプション） */
   useGpu?: boolean;
+  /** 録音後の文字起こしで話者を分ける。省略時は有効（モデルが無ければ何もしない） */
+  speakers?: boolean;
   /** ライブ文字起こしを有効にする。録音が有効なことが前提 */
   liveEnabled?: boolean;
   /** ライブ文字起こしのエンジン。省略時は Vosk。変更は次の記録から反映する */
@@ -251,8 +259,8 @@ export type TranscriptionStatusEvent = {
 export type TranscriptionProgressEvent = {
   type: 'transcription:progress';
   callId: string;
-  /** 処理段階。convert=音声変換, transcribe=whisper 実行 */
-  stage: 'convert' | 'transcribe';
+  /** 処理段階。convert=音声変換, transcribe=文字起こし, speakers=話者の区別 */
+  stage: 'convert' | 'transcribe' | 'speakers';
   /** 変換〜完了までを通した全体進捗 (0-100)。1秒ごとに補間して配信される */
   percent: number;
   /** 推定残り秒数（進捗速度から算出。算出前は null） */
@@ -315,6 +323,14 @@ export type ModelDownloadEvent = {
   done: boolean;
   error?: string;
 };
+/** 話者識別のモデルのダウンロード進捗 */
+export type DiarDownloadEvent = {
+  type: 'diar:download';
+  receivedBytes: number;
+  totalBytes: number | null;
+  done: boolean;
+  error?: string;
+};
 /** 更新の確認の結果。 */
 export interface UpdateCheckResult {
   status: 'upToDate' | 'available' | 'preparing' | 'disabled' | 'error';
@@ -372,6 +388,7 @@ export type AppEvent =
   | TranscriptionStatusEvent
   | TranscriptionProgressEvent
   | TranscriptionSummaryEvent
+  | DiarDownloadEvent
   | RecordingTogglePauseEvent
   | RecordingStateEvent
   | RecordingErrorEvent
@@ -445,6 +462,7 @@ export const DEFAULT_SETTINGS: Settings = {
     language: 'ja',
     modelDownloaded: {},
     prompt: '',
+    speakers: true,
   },
   confirmRecordingEnable: true,
   minimizeToTray: false,
