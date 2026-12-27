@@ -9,7 +9,7 @@ import { Store } from './store';
 import {
   CallRecord, CsvExportOptions, CsvImportResult, Settings,
   CallTranscript, WhisperModel, RecordKind, AudioSourceLabel, Marker,
-  RecordingSourceConfig, VoskLiveModel, TranscriptSegment,
+  RecordingSourceConfig, VoskLiveModel, TranscriptSegment, LiveEngineId,
   getRecordTags, tagsPatch,
   SelfUpdateAutoState,
 } from '../shared/types';
@@ -63,7 +63,13 @@ import {
   isVoskEngineInstalled, isVoskModelInstalled, downloadVosk,
   startLive as voskStartLive, stopLive as voskStopLive, feedPcm as voskFeedPcm,
   unloadModel as voskUnloadModel, shutdownVosk,
+  LiveHandlers, LiveTail,
 } from './vosk';
+import {
+  startLive as haasStartLive, stopLive as haasStopLive, feedPcm as haasFeedPcm, shutdownHaasLive,
+} from './haasLive';
+import { resolveHaasBin } from './haas';
+import { migrateDefaultModel } from '../shared/defaultModel';
 import { checkForUpdate, checkOnStartup, getLastCheckAt, UpdateCheckResult } from './updates';
 import { isAllowedUpdateUrl, buildLatestReleasePageUrl } from './updateCheckLogic';
 import {
@@ -329,11 +335,47 @@ function formatHMS(sec: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(rs).padStart(2, '0')}`;
 }
 
-// ============ ライブ文字起こし（Vosk） ============
-// 録音サービスウィンドウから 16kHz PCM を受け取り、Vosk で暫定テキストを生成する。
-// 確定版は従来どおり録音終了後に whisper が生成し、暫定 transcript を置き換える。
+// ============ ライブ文字起こし（Vosk / Haas-ja） ============
+// 録音サービスウィンドウから 16kHz PCM を受け取り、選んだエンジンで暫定テキストを生成する。
+// 確定版は従来どおり録音終了後に選んだモデルで生成し、暫定 transcript を置き換える。
+interface LiveEngine {
+  id: LiveEngineId;
+  /** 暫定の文字起こしに付けるモデル名 */
+  label: string;
+  start(handlers: LiveHandlers): Promise<void>;
+  feed(buf: Buffer): void;
+  stop(): Promise<LiveTail | null>;
+  /** 開始できなかったときの案内 */
+  startFailHint: string;
+}
+
+/** 設定で選んでいるライブ文字起こしのエンジン */
+function liveEngineOf(s: Settings): LiveEngine {
+  if (s.transcription.liveEngine === 'haas') {
+    return {
+      id: 'haas',
+      label: 'Haas-ja ライブ（暫定）',
+      start: haasStartLive,
+      feed: haasFeedPcm,
+      stop: haasStopLive,
+      startFailHint: '設定 → 文字起こし → ライブ文字起こしで準備状況を確認するか、Vosk に切り替えてください。',
+    };
+  }
+  const model = s.transcription.liveModel ?? 'small-ja';
+  return {
+    id: 'vosk',
+    label: 'vosk ライブ（暫定）',
+    start: (h) => voskStartLive(model, h),
+    feed: voskFeedPcm,
+    stop: voskStopLive,
+    startFailHint: '設定 → 文字起こし → ライブ文字起こしから、エンジンの旧バージョン (0.3.42) への入れ替えをお試しください。',
+  };
+}
+
 interface LiveSession {
   callId: string;
+  /** 記録の開始時に決めたエンジン（途中の設定変更は次の記録から） */
+  engine: LiveEngine;
   segments: TranscriptSegment[];
   /** モデルロード完了前に届いた PCM の一時バッファ（約30秒分まで） */
   pending: Buffer[];
@@ -470,6 +512,9 @@ function applyTermReplacements(text: string): string {
 /** ライブ文字起こしが使える構成か（設定 ON + エンジン・モデル配置済み） */
 async function isLiveReady(s: Settings): Promise<boolean> {
   if (!s.recording.enabled || !s.transcription.liveEnabled) return false;
+  if (s.transcription.liveEngine === 'haas') {
+    return (await isModelDownloaded('haas-ja-v1.5')) && (await resolveHaasBin()) !== null;
+  }
   const model = s.transcription.liveModel ?? 'small-ja';
   return (await isVoskEngineInstalled()) && (await isVoskModelInstalled(model));
 }
@@ -493,10 +538,25 @@ function updateLiveWindow(): void {
 
 async function startLiveSession(rec: CallRecord): Promise<void> {
   const s = store.getSettings();
-  if (!(await isLiveReady(s))) return;
-  const modelId = s.transcription.liveModel ?? 'small-ja';
+  const engine = liveEngineOf(s);
+  const ready = await isLiveReady(s);
+  // 確認している間に記録が終わっていたら始めない
+  if (getActive()?.id !== rec.id) return;
+  if (!ready) {
+    if (engine.id === 'haas' && s.recording.enabled && s.transcription.liveEnabled) {
+      hideLiveWindow();
+      logInfo('live', 'haas is not ready — live transcription not started');
+      broadcast('app-event', {
+        type: 'recording:error',
+        message: 'Haas-ja の準備ができていないため、ライブ文字起こしは始めていません（録音は継続しています）。\n'
+          + '設定 → 文字起こし → ライブ文字起こしから、モデルをダウンロードしてください。',
+      });
+    }
+    return;
+  }
   const sess: LiveSession = {
     callId: rec.id,
+    engine,
     segments: [],
     pending: [],
     ready: false,
@@ -504,7 +564,7 @@ async function startLiveSession(rec: CallRecord): Promise<void> {
   };
   liveSession = sess;
   try {
-    await voskStartLive(modelId, {
+    await engine.start({
       onSegment: (seg) => {
         if (liveSession !== sess) return;
         // 単語登録（置換辞書）で専門用語・固有名詞の表記を補正する
@@ -531,23 +591,24 @@ async function startLiveSession(rec: CallRecord): Promise<void> {
     });
     if (liveSession !== sess || sess.stopped) {
       // モデルロード中に記録が終了した
-      await voskStopLive().catch(() => {});
+      await engine.stop().catch(() => {});
       return;
     }
     sess.ready = true;
-    for (const buf of sess.pending) voskFeedPcm(buf);
+    for (const buf of sess.pending) engine.feed(buf);
     sess.pending = [];
     broadcast('app-event', { type: 'live:state', callId: sess.callId, active: true });
-    logInfo('live', `session started for ${rec.id} (model=${modelId})`);
+    logInfo('live', `session started for ${rec.id} (engine=${engine.id})`);
   } catch (err) {
     const message = (err as Error).message;
     if (liveSession === sess) liveSession = null;
     logInfo('live', `start failed: ${message}`);
+    // 読み込み中に記録が終わって取り消した場合は知らせない
+    if (engine.id === 'haas' && sess.stopped) return;
     broadcast('app-event', { type: 'live:state', callId: rec.id, active: false, error: message });
     broadcast('app-event', {
       type: 'recording:error',
-      message: `ライブ文字起こしを開始できませんでした（録音は継続しています）: ${message}\n`
-        + '設定 → 文字起こし → ライブ文字起こしから、エンジンの旧バージョン (0.3.42) への入れ替えをお試しください。',
+      message: `ライブ文字起こしを開始できませんでした（録音は継続しています）: ${message}\n${engine.startFailHint}`,
     });
   }
 }
@@ -558,7 +619,10 @@ async function stopLiveSession(): Promise<void> {
   sess.stopped = true;
   liveSession = null;
   if (!sess.ready) return;   // startLiveSession 側が後始末する
-  const tail = await voskStopLive().catch(() => null);
+  const tail = await sess.engine.stop().catch(() => null);
+  if (sess.engine.id === 'vosk' && !liveSession && store.getSettings().transcription.liveEngine === 'haas') {
+    voskUnloadModel();
+  }
   if (tail && tail.text) {
     sess.segments.push({ start: tail.startSec, end: tail.endSec, text: applyTermReplacements(tail.text) });
   }
@@ -574,7 +638,7 @@ async function stopLiveSession(): Promise<void> {
   const transcript: CallTranscript = {
     text: sess.segments.map((x) => x.text).join('\n'),
     language: 'ja',
-    model: 'vosk ライブ（暫定）',
+    model: sess.engine.label,
     createdAt: new Date().toISOString(),
     segments: sess.segments,
   };
@@ -687,6 +751,16 @@ function reRegisterShortcuts(): void {
   }
 }
 
+/** 標準モデルの変更の引き継ぎ（起動時と、バックアップからの復元後） */
+async function applyDefaultModelMigration(): Promise<void> {
+  const t = store.getSettings().transcription;
+  if (t.haasDefaultChecked) return;
+  const next = migrateDefaultModel(t, await isModelDownloaded(t.model));
+  if (!next) return;
+  store.setSettings({ ...store.getSettings(), transcription: next });
+  if (next.model !== t.model) logInfo('model', `default model switched ${t.model} -> ${next.model}`);
+}
+
 /**
  * settings の変更に追随して必要な副作用（ショートカット再登録・トレイ設定・
  * ライブ字幕ウィンドウ・Teams 検知ポーリング等）を反映する。
@@ -699,7 +773,9 @@ function applySettingsSideEffects(prev: Settings, next: Settings): void {
   if (prev.hudSize !== next.hudSize) setHudSize(next.hudSize);
   if (prev.launchAtLogin !== next.launchAtLogin) applyLaunchAtLogin(next.launchAtLogin);
   // ライブ文字起こしを無効化したらモデルをメモリから解放（セッション中は保持）
-  if (prev.transcription.liveEnabled && !next.transcription.liveEnabled && !liveSession) {
+  const leftVosk = (prev.transcription.liveEnabled && !next.transcription.liveEnabled)
+    || (prev.transcription.liveEngine !== 'haas' && next.transcription.liveEngine === 'haas');
+  if (leftVosk && !liveSession) {
     voskUnloadModel();
   }
   broadcast('app-event', { type: 'settings:updated', settings: next });
@@ -1145,7 +1221,7 @@ function setupIpc(): void {
     };
   });
 
-  // ============ ライブ文字起こし（Vosk） ============
+  // ============ ライブ文字起こし ============
   // 現在のウィンドウ名一覧（Teams 検知の調整・診断用）
   ipcMain.handle('teams:list-windows', async (): Promise<string[]> => {
     try {
@@ -1211,7 +1287,7 @@ function setupIpc(): void {
       if (sess.pending.length < 120) sess.pending.push(b);
       return;
     }
-    voskFeedPcm(b);
+    sess.engine.feed(b);
   });
 
   // 録音ファイル (MP3) を名前を付けて保存
@@ -1510,6 +1586,7 @@ function setupIpc(): void {
     const json = JSON.parse(raw);
     const prevSettings = store.getSettings();
     const { calls } = await store.restoreFromJson(json);
+    await applyDefaultModelMigration();
     const backupPath = path.join(
       app.getPath('userData'),
       'backups',
@@ -1525,6 +1602,7 @@ function setupIpc(): void {
   ipcMain.handle('backup:restore-json', async (_e, json: unknown): Promise<{ calls: number; backupPath: string }> => {
     const prevSettings = store.getSettings();
     const { calls } = await store.restoreFromJson(json);
+    await applyDefaultModelMigration();
     const backupPath = path.join(
       app.getPath('userData'),
       'backups',
@@ -2403,6 +2481,7 @@ async function main() {
   // 文字起こしの自動再開より前に済ませる。
   await carryOverFromOldInstallDir();
   await store.init();
+  await applyDefaultModelMigration();
   setupIpc();
   setupTranscriptionHandlers();
   setupMediaPermissions();
@@ -2524,8 +2603,9 @@ app.on('will-quit', () => {
   destroyRecorderWindow();
   // 実行中の whisper プロセスを残さない
   shutdownTranscription();
-  // Vosk ライブ認識ワーカーも残さない
+  // ライブ認識のプロセスも残さない
   shutdownVosk();
+  shutdownHaasLive();
   if (powerBlockerId !== null) powerSaveBlocker.stop(powerBlockerId);
 });
 

@@ -1,7 +1,7 @@
 import { ComponentType, ReactNode, useEffect, useRef, useState } from 'react';
 import {
   AppEvent, RecordingSourceConfig, Settings, TagDef, ThemePref, WhisperModel, isHaasModel,
-  VoskLiveModel, VOSK_MODELS, TranscriptionSettings, TermReplacement, AppInfo,
+  VoskLiveModel, VOSK_MODELS, LiveEngineId, TranscriptionSettings, TermReplacement, AppInfo,
 } from '../../shared/types';
 import {
   SlidersHorizontal, Mic, FileText, Video, Keyboard, Tag, Database, Info,
@@ -155,7 +155,7 @@ function WhisperSetup({
       )}
       {haas && (
         <div className="mt-1 text-xs text-ink-mute">
-          Haas-ja は日本語専用で、whisper.cpp は使いません。下のボタンは whisper のモデルを使う場合の準備です。
+          Haas-ja は日本語専用で、whisper.cpp は使いません。下のボタンは、英語など日本語以外を whisper のモデルで文字起こしする場合の準備です。
         </div>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -210,7 +210,7 @@ function WhisperSetup({
   );
 }
 
-/** ライブ文字起こし（Vosk）の設定 + エンジン・モデルのアプリ内ダウンロード */
+/** ライブ文字起こしの設定（エンジンの選択 + Vosk / Haas-ja の準備） */
 function LiveTranscribeSetup({
   recordingEnabled,
   transcription,
@@ -222,12 +222,49 @@ function LiveTranscribeSetup({
 }) {
   const enabled = transcription.liveEnabled ?? false;
   const model = transcription.liveModel ?? 'small-ja';
+  const engine: LiveEngineId = transcription.liveEngine ?? 'vosk';
+  const haas = engine === 'haas';
+  // Haas-ja の準備状況（null は確認中）と、モデルのダウンロード状況
+  const [haasSetup, setHaasSetup] = useState<{ ok: true } | { ok: false; error: string } | null>(null);
+  const [haasFile, setHaasFile] = useState(true);
+  const [haasProgress, setHaasProgress] = useState<{ rec: number; total: number | null } | null>(null);
+  const [haasError, setHaasError] = useState<string | null>(null);
+  const transcriptionRef = useRef(transcription);
+  transcriptionRef.current = transcription;
   const [status, setStatus] = useState<{ engine: boolean; models: Record<VoskLiveModel, boolean> } | null>(null);
   const [downloading, setDownloading] = useState<null | 'engine' | 'engine-legacy' | VoskLiveModel>(null);
   const [progress, setProgress] = useState<{ step: string; rec: number; total: number | null } | null>(null);
   const [dlError, setDlError] = useState<string | null>(null);
 
   const refresh = () => { void window.api.vosk.status().then(setStatus).catch(() => {}); };
+  const refreshHaas = () => {
+    void window.api.transcription.checkSetup('haas-ja-v1.5').then(setHaasSetup).catch(() => {});
+    void window.api.transcription.modelStatus('haas-ja-v1.5').then((r) => setHaasFile(r.downloaded)).catch(() => {});
+  };
+  const haasDownloaded = !!transcription.modelDownloaded['haas-ja-v1.5'];
+  // 下のモデル一覧でダウンロード・削除したときも追随する
+  useEffect(() => { refreshHaas(); }, [haasDownloaded]);
+
+  useEffect(() => window.api.onEvent((e: AppEvent) => {
+    if (e.type !== 'model:download' || e.model !== 'haas-ja-v1.5') return;
+    if (!e.done) {
+      setHaasProgress({ rec: e.receivedBytes, total: e.totalBytes });
+      return;
+    }
+    setHaasProgress(null);
+    if (e.error) {
+      setHaasError(toUserMessage(e.error, 'ダウンロードに失敗しました'));
+    } else {
+      onChange({ modelDownloaded: { ...transcriptionRef.current.modelDownloaded, 'haas-ja-v1.5': true } });
+      refreshHaas();
+    }
+  }), []);
+
+  const downloadHaas = async () => {
+    setHaasError(null);
+    setHaasProgress({ rec: 0, total: null });
+    await window.api.transcription.downloadModel('haas-ja-v1.5');
+  };
 
   useEffect(() => {
     refresh();
@@ -259,24 +296,25 @@ function LiveTranscribeSetup({
   const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
   const engineOk = status?.engine ?? false;
   const modelOk = status?.models?.[model] ?? false;
-  const ready = engineOk && modelOk;
+  const ready = haas ? haasSetup?.ok === true : engineOk && modelOk;
+  const haasPct = haasProgress?.total ? Math.round((haasProgress.rec / haasProgress.total) * 100) : null;
 
   return (
     <div className="rounded-md border border-rule bg-paper p-3">
       <div className="mb-1 flex items-center justify-between">
         <div className="inline-flex items-center gap-1.5 text-xs font-medium text-ink">
           <AudioLines size={13} className="text-accent-ink" />
-          ライブ文字起こし（実験的 / Vosk）
+          ライブ文字起こし（実験的）
         </div>
         <button
-          onClick={refresh}
+          onClick={() => { refresh(); refreshHaas(); }}
           className="rounded border border-rule bg-surface px-2 py-0.5 text-xs hover:bg-paper"
         >
           再チェック
         </button>
       </div>
       <p className="mb-2 text-xs text-ink-mute">
-        録音中の音声をその場で認識し、HUD と編集画面に暫定テキストを表示します（オフライン動作）。
+        録音中の音声をその場で認識し、ライブ字幕ウィンドウと編集画面に暫定テキストを表示します（オフライン動作）。
         録音終了後は、選んだモデルで確定版を生成します。
       </p>
       <div className="flex flex-wrap items-center gap-2 text-sm text-ink">
@@ -288,8 +326,50 @@ function LiveTranscribeSetup({
         />
         <label htmlFor="swLiveEnabled" className="cursor-pointer">録音中にライブ文字起こしを表示する</label>
         {!recordingEnabled && <span className="text-xs text-ink-mute">— 先に録音を有効にしてください</span>}
-        {recordingEnabled && !ready && <span className="text-xs text-ink-mute">— 下のエンジンとモデルの配置が必要です</span>}
+        {recordingEnabled && !ready && (
+          <span className="text-xs text-ink-mute">— 下の{haas ? 'モデル' : 'エンジンとモデル'}の配置が必要です</span>
+        )}
       </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <Segmented
+          ariaLabel="ライブ文字起こしのエンジン"
+          value={engine}
+          onChange={(v) => onChange({ liveEngine: v })}
+          options={[
+            { value: 'vosk', label: 'Vosk（軽い）' },
+            { value: 'haas', label: 'Haas-ja（高精度・実験的）' },
+          ]}
+        />
+        <span className="text-xs text-ink-mute">変更は次の記録から反映します</span>
+      </div>
+      {haas && (
+        <div className="mt-2 space-y-2">
+          <p className="text-xs text-ink-mute">
+            日本語専用で、録音後の Haas-ja と同じモデルを使います。文字は1〜数秒遅れて出ます。
+            CPU を多めに使うので、重いと感じたら Vosk に戻してください。
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`inline-flex items-center gap-1 text-xs ${ready ? 'text-ok' : 'text-ink-mute'}`}>
+              {ready ? <><CircleCheck size={13} />モデルは配置済み</> : <><AlertTriangle size={13} />{haasSetup === null ? '確認中…' : '準備ができていません'}</>}
+            </span>
+            {haasSetup && !haasFile && (
+              <button
+                onClick={downloadHaas}
+                disabled={haasProgress !== null}
+                className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90 disabled:opacity-50"
+              >
+                {haasProgress ? 'ダウンロード中…' : <><Download size={12} className="mr-1 inline align-[-1px]" />モデルをダウンロード（約345MB）</>}
+              </button>
+            )}
+            {haasPct !== null && <span className="text-xs text-ink-mute">ダウンロード中 {haasPct}%</span>}
+          </div>
+          {haasSetup && !haasSetup.ok && haasFile && (
+            <div className="whitespace-pre-wrap text-xs text-danger">{haasSetup.error}</div>
+          )}
+          {haasError && <div className="whitespace-pre-wrap text-xs text-danger">{haasError}</div>}
+        </div>
+      )}
+      {!haas && (<>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <span className={`inline-flex items-center gap-1 text-xs ${engineOk ? 'text-ok' : 'text-ink-mute'}`}>
           {engineOk ? <CircleCheck size={13} /> : <AlertTriangle size={13} />}
@@ -357,6 +437,7 @@ function LiveTranscribeSetup({
       {dlError && (
         <div className="mt-2 whitespace-pre-wrap text-xs text-danger">{dlError}</div>
       )}
+      </>)}
     </div>
   );
 }
@@ -1513,13 +1594,13 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
           ],
         },
         {
-          heading: 'ライブ文字起こし（実験的 / Vosk）',
+          heading: 'ライブ文字起こし（実験的）',
           rows: [
             {
               id: 'liveTranscribe',
               label: 'ライブ文字起こしの設定',
-              description: '録音中に暫定テキストを HUD・編集画面へ表示するための engine/model の準備',
-              keywords: ['ライブ文字起こし', 'vosk', 'モデル'],
+              description: '録音中の暫定テキストを表示するための、エンジンの選択とモデルの準備',
+              keywords: ['ライブ文字起こし', 'vosk', 'haas', 'エンジン', 'モデル', '字幕'],
               full: true,
               render: () => (
                 <LiveTranscribeSetup
@@ -1537,7 +1618,7 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
             {
               id: 'transcriptionPrompt',
               label: '用語ヒント',
-              description: '社名・人名・専門用語を読点区切りで書くと、whisper（確定版）の固有名詞の認識精度が上がります。※ Haas-ja とライブ文字起こし（Vosk）にはこのヒントは効きません。下の「単語登録」をお使いください',
+              description: '社名・人名・専門用語を読点区切りで書くと、whisper（確定版）の固有名詞の認識精度が上がります。※ Haas-ja とライブ文字起こしにはこのヒントは効きません。下の「単語登録」をお使いください',
               keywords: ['用語ヒント', 'プロンプト', '固有名詞'],
               full: true,
               controlId: 'taPrompt',
@@ -1555,7 +1636,7 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
             {
               id: 'termReplacements',
               label: '単語登録（置換辞書）',
-              description: '認識結果の誤変換を「誤り → 正しい語」で自動置換します。ライブ（Vosk）にも録音後の確定版（whisper・Haas-ja）にも適用されます。ライブで専門用語が別の語に誤認識されるときは、その誤認識語を左に、正しい語を右に登録してください（例: 「コールスタック → CallStack」）',
+              description: '認識結果の誤変換を「誤り → 正しい語」で自動置換します。ライブ文字起こし（Vosk・Haas-ja）にも録音後の確定版（whisper・Haas-ja）にも適用されます。ライブで専門用語が別の語に誤認識されるときは、その誤認識語を左に、正しい語を右に登録してください（例: 「コールスタック → CallStack」）',
               keywords: ['単語登録', '置換辞書', '誤変換'],
               full: true,
               render: () => (

@@ -31,9 +31,17 @@ export class WhisperMissingError extends Error {
   }
 }
 
+function modelMissingMessage(model: WhisperModel): string {
+  if (isHaasModel(model)) {
+    return 'Haas-ja のモデル（約 345MB）が未ダウンロードです。設定 → 文字起こし のモデル一覧でダウンロードしてください。\n'
+      + '英語など日本語以外は whisper のモデルを選んでください。';
+  }
+  return `モデル '${model}' が未ダウンロードです。設定画面からダウンロードしてください。`;
+}
+
 export async function checkSetup(model: WhisperModel, useGpu = false): Promise<{ ok: true } | { ok: false; error: string }> {
   if (!(await isModelDownloaded(model))) {
-    return { ok: false, error: `モデル '${model}' が未ダウンロードです。設定画面からダウンロードしてください。` };
+    return { ok: false, error: modelMissingMessage(model) };
   }
   // Haas-ja は同梱の haas-gguf を使う（whisper.cpp は不要）
   if (isHaasModel(model)) {
@@ -92,7 +100,7 @@ export async function transcribe(
   cancelToken?: { cancelled: boolean; kill: (() => void) | null },
 ): Promise<CallTranscript> {
   if (!(await isModelDownloaded(opts.model))) {
-    throw new Error(`モデル '${opts.model}' が未ダウンロードです。設定画面からダウンロードしてください。`);
+    throw new Error(modelMissingMessage(opts.model));
   }
   // Haas-ja は日本語専用。言語・用語ヒント・GPU の指定は使わない
   if (isHaasModel(opts.model)) {

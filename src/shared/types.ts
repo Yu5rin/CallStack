@@ -141,15 +141,22 @@ export interface TranscriptionSettings {
   prompt: string;
   /** GPU (CUDA) 版 whisper を使用する（隠しコマンドで解放される上級者向けオプション） */
   useGpu?: boolean;
-  /** ライブ文字起こし（Vosk）を有効にする。録音が有効なことが前提 */
+  /** ライブ文字起こしを有効にする。録音が有効なことが前提 */
   liveEnabled?: boolean;
+  /** ライブ文字起こしのエンジン。省略時は Vosk。変更は次の記録から反映する */
+  liveEngine?: LiveEngineId;
   /** ライブ文字起こしに使う Vosk モデル */
   liveModel?: VoskLiveModel;
   /**
    * 単語登録（置換辞書）。認識結果に含まれる誤変換を from → to で自動置換する。
-   * ライブ（Vosk）にも whisper の確定版にも適用され、専門用語・固有名詞の表記を補正する。
+   * ライブ文字起こしにも録音後の確定版にも適用され、専門用語・固有名詞の表記を補正する。
    */
   termReplacements?: TermReplacement[];
+  /**
+   * 標準モデルを Haas-ja にしたときの引き継ぎ判定が済んだか（defaultModel.ts）。
+   * DEFAULT_SETTINGS には入れない（旧データに混ざると判定できなくなる）。
+   */
+  haasDefaultChecked?: boolean;
 }
 
 /** 置換辞書の1エントリ（誤り from を正しい語 to に置換） */
@@ -159,6 +166,8 @@ export interface TermReplacement {
 }
 
 export type VoskLiveModel = 'small-ja' | 'ja';
+
+export type LiveEngineId = 'vosk' | 'haas';
 
 export const VOSK_MODELS: Array<{ id: VoskLiveModel; sizeMb: number; label: string }> = [
   { id: 'small-ja', sizeMb: 48,   label: 'small-ja (約 48MB, 軽量・推奨)' },
@@ -295,7 +304,7 @@ export type VoskDownloadEvent = {
   totalBytes: number | null;
   error?: string;
 };
-/** ライブ文字起こしの暫定テキスト（Vosk）。final=false は途中経過で、次の同 final=false を置き換える */
+/** ライブ文字起こしの暫定テキスト。final=false は途中経過で、次の同 final=false を置き換える */
 export type LiveSegmentEvent = {
   type: 'live:segment';
   callId: string;
@@ -438,7 +447,7 @@ export const DEFAULT_SETTINGS: Settings = {
     trimSilence: true,
   },
   transcription: {
-    model: 'small',
+    model: 'haas-ja-v1.5',
     language: 'ja',
     modelDownloaded: {},
     prompt: '',
@@ -472,11 +481,11 @@ export function audioSourceLabel(cfg: RecordingSourceConfig): AudioSourceLabel |
 }
 
 export const WHISPER_MODELS: Array<{ id: WhisperModel; sizeMb: number; label: string }> = [
+  { id: 'haas-ja-v1.5', sizeMb: 345, label: 'Haas-ja v1.5（約 345MB, 推奨・日本語専用・whisper.cpp 不要）' },
   { id: 'tiny',   sizeMb: 75,   label: 'tiny (約 75MB, 速度優先)' },
   { id: 'base',   sizeMb: 142,  label: 'base (約 142MB)' },
-  { id: 'small',  sizeMb: 466,  label: 'small (約 466MB, バランス・推奨)' },
-  { id: 'haas-ja-v1.5', sizeMb: 345, label: 'Haas-ja v1.5（約 345MB, 日本語専用・高速・高精度）' },
-  { id: 'kotoba-v2', sizeMb: 1500, label: 'Kotoba-Whisper v2.0 (約 1.5GB, 日本語特化・高速・推奨)' },
+  { id: 'small',  sizeMb: 466,  label: 'small (約 466MB, バランス)' },
+  { id: 'kotoba-v2', sizeMb: 1500, label: 'Kotoba-Whisper v2.0 (約 1.5GB, 日本語特化・高速)' },
   { id: 'medium', sizeMb: 1500, label: 'medium (約 1.5GB, 高精度)' },
   { id: 'large-v3-turbo', sizeMb: 1620, label: 'large-v3-turbo (約 1.6GB, 最高精度・medium より高速。会議向け)' },
 ];

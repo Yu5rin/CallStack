@@ -11,7 +11,7 @@ const FONT: Record<LiveFontSize, { cls: string; label: string }> = {
 
 /**
  * ライブ字幕ウィンドウ（独立・移動/リサイズ可能）。
- * 録音中の Vosk 暫定テキストをリアルタイム表示する。
+ * 録音中の暫定テキスト（Vosk / Haas-ja）をリアルタイム表示する。
  */
 export function LiveApp() {
   const [lines, setLines] = useState<string[]>([]);
@@ -110,7 +110,7 @@ export function LiveApp() {
           <button
             onClick={handleClose}
             className="ml-1 rounded p-0.5 text-ink-mute transition hover:bg-danger hover:text-on-accent"
-            title="ライブ字幕を閉じる（小窓（HUD）の「字幕」ボタンで再表示）"
+            title="ライブ字幕を閉じる（小窓の「字幕」ボタンで再表示）"
           >
             <X size={14} strokeWidth={2.5} />
           </button>

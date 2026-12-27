@@ -64,7 +64,7 @@ export function OnboardingDialog({ settings, onFinish }: Props) {
         <li className="flex items-center gap-3">{kbd(settings.shortcuts.togglePauseRecording)} <span>録音の一時停止/再開</span></li>
       </ul>
       <p className="text-xs text-ink-mute">
-        記録中は画面端に HUD（小窓）が表示され、そこからも操作できます。
+        記録中は画面端に小窓が表示され、そこからも操作できます。
       </p>
     </div>,
 
@@ -102,15 +102,11 @@ export function OnboardingDialog({ settings, onFinish }: Props) {
     <div key="transcribe" className="space-y-4">
       <h2 className="inline-flex items-center gap-2 text-lg font-medium text-ink"><FileText size={18} className="text-ink-mute" />文字起こし（オフライン）</h2>
       <p className="text-sm leading-relaxed text-ink-mute">
-        録音した音声は whisper.cpp で<strong>完全オフライン</strong>文字起こしできます。
-        利用には初回のみ2つのダウンロードが必要です（設定画面のボタンで完結します）:
+        録音した音声は<strong>完全オフライン</strong>で文字起こしできます。
+        日本語なら、Haas-ja v1.5 モデル（約 345MB）を1回ダウンロードするだけで使えます（設定画面のボタンで完結します）。
       </p>
-      <ol className="list-decimal space-y-1 pl-5 text-sm text-ink">
-        <li>whisper.cpp 本体（約 10MB）</li>
-        <li>認識モデル（small 約 466MB を推奨）</li>
-      </ol>
       <p className="text-xs text-ink-mute">
-        日本語だけでよければ、whisper.cpp が不要な Haas-ja v1.5 モデル（約 345MB）も選べます。
+        英語など日本語以外は、whisper.cpp 本体と whisper のモデルを使います。
       </p>
       <p className="text-xs text-ink-mute">
         「設定を開く」を押すと、文字起こしセクションからすぐにセットアップできます。

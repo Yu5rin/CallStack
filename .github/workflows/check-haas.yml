@@ -11,6 +11,7 @@ on:
       - '.github/workflows/check-haas.yml'
       - 'src/main/haas*.ts'
       - 'src/main/speechSplit.ts'
+      - 'scripts/check-haas-live.mjs'
   workflow_dispatch:
 
 permissions:
@@ -82,6 +83,17 @@ jobs:
           if ($out.Count -ne 2 -or $out[0] -notmatch "^0001\.wav`t" -or $out[1] -notmatch "^0002\.wav`t") {
             throw "unexpected output ($($out.Count) lines)"
           }
+
+      # ライブ認識のやり取り（READY、1回ごとに1行、終了）を、上で取得したモデルで確かめる
+      - name: Live smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $exe = (Resolve-Path 'resources/haas/haas-gguf.exe').Path
+          $model = 'C:\追加\data\models\haas-ja-v1.5-q4_k.gguf'
+          node --experimental-strip-types scripts/check-haas-live.mjs $exe $model
+          if ($LASTEXITCODE -ne 0) { throw "live smoke test failed: $LASTEXITCODE" }
 
       - name: Run unit tests
         run: |
