@@ -647,7 +647,7 @@ export function RecordDetail({
                       value={transcribeModel}
                       onChange={(e) => setTranscribeModel(e.target.value as WhisperModel)}
                       className="rounded-md border border-rule bg-surface px-1.5 py-1 text-xs text-ink"
-                      title="文字起こしに使うモデルを選択（大きいほど高精度・低速）"
+                      title="文字起こしに使うモデルを選択（whisper は大きいほど高精度・低速。Haas-ja は日本語専用）"
                     >
                       {WHISPER_MODELS.map((m) => <option key={m.id} value={m.id}>{m.id}</option>)}
                     </select>
@@ -689,7 +689,7 @@ export function RecordDetail({
         <div className="flex min-h-[10rem] flex-col">
           <div className="mb-2 flex flex-none flex-wrap items-center gap-1.5 text-sm font-medium text-ink">
             <AudioLines size={14} className="text-accent-ink" />ライブ文字起こし（暫定）
-            <span className="text-xs font-normal text-ink-mute">録音終了後に whisper が確定版を生成します</span>
+            <span className="text-xs font-normal text-ink-mute">録音終了後に確定版を生成します</span>
           </div>
           <div ref={liveScrollRef} className="min-h-0 flex-1 overflow-y-auto rounded-md border border-rule bg-surface p-3 text-sm leading-relaxed">
             {liveLines.length === 0 && !livePartial ? (

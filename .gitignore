@@ -8,3 +8,6 @@ release/
 .env.local
 .vscode/
 .idea/
+# haas-gguf の実行ファイル（scripts/build-haas.ps1 で作る）
+resources/haas/*.exe
+resources/haas/haas-gguf

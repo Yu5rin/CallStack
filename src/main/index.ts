@@ -457,7 +457,7 @@ function stopTeamsPolling(): void {
   teamsNotifiedForSession = false;
 }
 
-/** 置換辞書（単語登録）を適用して認識結果の表記を補正する。ライブ・whisper 共通 */
+/** 置換辞書（単語登録）を適用して認識結果の表記を補正する。ライブ・録音後の確定版で共通 */
 function applyTermReplacements(text: string): string {
   const list = store.getSettings().transcription.termReplacements ?? [];
   let out = text;
@@ -1301,9 +1301,10 @@ function setupIpc(): void {
     return cancelTranscription(callId);
   });
 
-  ipcMain.handle('transcription:check-setup', async () => {
+  ipcMain.handle('transcription:check-setup', async (_e, model?: WhisperModel) => {
     const s = store.getSettings();
-    return checkTranscriptionSetup(s.transcription.model, s.transcription.useGpu ?? false);
+    // 設定画面は、保存の反映を待たずに選んだモデルの状態を確認できる
+    return checkTranscriptionSetup(model ?? s.transcription.model, s.transcription.useGpu ?? false);
   });
 
   ipcMain.handle('transcription:download-model', async (_e, model: WhisperModel) => {
@@ -1778,7 +1779,7 @@ function setupTranscriptionHandlers(): void {
       updatePowerBlocker();
     },
     onDone: (callId, transcript) => {
-      // 単語登録（置換辞書）を whisper の確定版にも適用する
+      // 単語登録（置換辞書）を録音後の確定版にも適用する
       const segments = (transcript.segments ?? []).map((s) => ({ ...s, text: applyTermReplacements(s.text) }));
       const corrected: CallTranscript = {
         ...transcript,

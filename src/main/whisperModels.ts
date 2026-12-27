@@ -1,4 +1,5 @@
-import { promises as fs } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { WhisperModel } from '../shared/types';
 import { getDirs } from './paths';
@@ -14,7 +15,29 @@ const MODEL_FILES: Record<WhisperModel, string> = {
   'large-v3-turbo': 'ggml-large-v3-turbo.bin',
   // Kotoba-Whisper v2.0（日本語特化・distil 系で高速）の ggml
   'kotoba-v2': 'ggml-kotoba-whisper-v2.0.bin',
+  // Haas-ja v1.5（日本語専用。whisper.cpp ではなく同梱の haas-gguf で使う）
+  'haas-ja-v1.5': 'haas-ja-v1.5-q4_k.gguf',
 };
+
+/** 版を固定して配布しているモデルは、ダウンロード後にサイズと SHA256 を照合する */
+const MODEL_CHECKS: Partial<Record<WhisperModel, { bytes: number; sha256: string }>> = {
+  'haas-ja-v1.5': {
+    bytes: 360813344,
+    sha256: 'fe234ae245c963b980c11db1a4f77bac202442d73224baa2846b5e2748f1a820',
+  },
+};
+
+async function verifyDownload(model: WhisperModel, file: string): Promise<void> {
+  const expected = MODEL_CHECKS[model];
+  if (!expected) return;
+  const fail = (): never => {
+    throw new Error('ダウンロードしたモデルが壊れているか、想定と異なります。もう一度ダウンロードしてください');
+  };
+  if ((await fs.stat(file)).size !== expected.bytes) fail();
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  if (hash.digest('hex') !== expected.sha256) fail();
+}
 
 /**
  * モデルごとのダウンロード候補 URL（上から順に試す）。
@@ -22,6 +45,11 @@ const MODEL_FILES: Record<WhisperModel, string> = {
  */
 function modelUrls(model: WhisperModel): string[] {
   const file = MODEL_FILES[model];
+  if (model === 'haas-ja-v1.5') {
+    return [
+      `https://huggingface.co/third-intelligence/Haas-ja-v1.5-GGUF/resolve/eee41edbda83f73f995d07d05a6e4444dbb32255/${file}`,
+    ];
+  }
   if (model === 'kotoba-v2') {
     return [
       `https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/${file}`,
@@ -67,6 +95,7 @@ export async function downloadModel(
   for (const url of urls) {
     try {
       await downloadTo(url, tmp, onProgress);
+      await verifyDownload(model, tmp);
       await fs.rename(tmp, target);
       return;
     } catch (err) {

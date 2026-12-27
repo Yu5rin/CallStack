@@ -1,6 +1,6 @@
 import { ComponentType, ReactNode, useEffect, useRef, useState } from 'react';
 import {
-  AppEvent, RecordingSourceConfig, Settings, TagDef, ThemePref, WhisperModel,
+  AppEvent, RecordingSourceConfig, Settings, TagDef, ThemePref, WhisperModel, isHaasModel,
   VoskLiveModel, VOSK_MODELS, TranscriptionSettings, TermReplacement, AppInfo,
 } from '../../shared/types';
 import {
@@ -65,10 +65,14 @@ if (typeof window !== 'undefined') {
 
 /** whisper.cpp のセットアップ状態 + 実行ファイルのアプリ内ダウンロード */
 function WhisperSetup({
+  model,
+  modelDownloaded,
   gpuUnlocked,
   useGpu,
   onToggleGpu,
 }: {
+  model: WhisperModel;
+  modelDownloaded: boolean;
   gpuUnlocked: boolean;
   useGpu: boolean;
   onToggleGpu: (v: boolean) => void;
@@ -83,21 +87,30 @@ function WhisperSetup({
   const run = async () => {
     setChecking(true);
     try {
-      setStatus(await window.api.transcription.checkSetup());
+      setStatus(await window.api.transcription.checkSetup(model));
       setGpuInstalled((await window.api.whisper.binaryStatus('gpu')).installed);
     } finally {
       setChecking(false);
     }
   };
 
+  // 選んでいるモデルや配置の状況が変わったら確認し直す
+  // ダウンロード完了イベントの購読は初回だけなので、最新の run は ref 経由で呼ぶ
+  const runRef = useRef(run);
+  runRef.current = run;
   useEffect(() => {
-    run();
+    void run();
+  }, [model, modelDownloaded]);
+
+  const haas = isHaasModel(model);
+
+  useEffect(() => {
     const off = window.api.onEvent((e: AppEvent) => {
       if (e.type !== 'whisperbin:download') return;
       if (e.step === 'done') {
         setDownloading(null);
         setProgress(null);
-        void run();
+        void runRef.current();
       } else if (e.step === 'error') {
         setDownloading(null);
         setProgress(null);
@@ -140,11 +153,18 @@ function WhisperSetup({
           <div className="whitespace-pre-wrap text-xs text-danger">{toUserMessage(status.error, '文字起こしの準備を確認できませんでした')}</div>
         </div>
       )}
+      {haas && (
+        <div className="mt-1 text-xs text-ink-mute">
+          Haas-ja は日本語専用で、whisper.cpp は使いません。下のボタンは whisper のモデルを使う場合の準備です。
+        </div>
+      )}
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <button
           onClick={() => download('cpu')}
           disabled={downloading !== null}
-          className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90 disabled:opacity-50"
+          className={`rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${haas
+            ? 'border border-rule bg-surface text-ink hover:bg-paper'
+            : 'bg-accent text-on-accent hover:bg-accent/90'}`}
           title="whisper.cpp の Windows ビルドを GitHub から取得して自動配置します"
         >
           {downloading === 'cpu' ? 'ダウンロード中…' : <><Download size={12} className="mr-1 inline align-[-1px]" />whisper.cpp をダウンロード</>}
@@ -257,7 +277,7 @@ function LiveTranscribeSetup({
       </div>
       <p className="mb-2 text-xs text-ink-mute">
         録音中の音声をその場で認識し、HUD と編集画面に暫定テキストを表示します（オフライン動作）。
-        録音終了後は従来どおり whisper が高精度の確定版を生成します。
+        録音終了後は、選んだモデルで確定版を生成します。
       </p>
       <div className="flex flex-wrap items-center gap-2 text-sm text-ink">
         <Switch
@@ -1425,19 +1445,25 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
       id: 'transcription',
       title: '文字起こし',
       icon: FileText,
-      intro: 'すべてオフラインで動作します。初回のみ whisper.cpp 本体とモデルのダウンロードが必要です。',
+      intro: isHaasModel(draft.transcription.model)
+        ? 'すべてオフラインで動作します。初回のみモデルのダウンロードが必要です（Haas-ja は whisper.cpp 不要）。'
+        : 'すべてオフラインで動作します。初回のみ whisper.cpp 本体とモデルのダウンロードが必要です。',
       groups: [
         {
-          heading: 'whisper.cpp（確定版の文字起こしエンジン）',
+          heading: '確定版の文字起こしエンジン',
           rows: [
             {
               id: 'whisperSetup',
-              label: 'whisper.cpp のセットアップ',
-              description: '実行ファイルのダウンロードと GPU（CUDA）版の利用可否',
-              keywords: ['whisper', 'エンジン', 'GPU', 'CUDA', 'NVIDIA', 'ダウンロード'],
+              label: '文字起こしエンジンのセットアップ',
+              description: isHaasModel(draft.transcription.model)
+                ? '選んでいるモデル（Haas-ja）の準備状況'
+                : 'whisper.cpp の実行ファイルのダウンロードと GPU（CUDA）版の利用可否',
+              keywords: ['whisper', 'haas', 'エンジン', 'GPU', 'CUDA', 'NVIDIA', 'ダウンロード'],
               full: true,
               render: () => (
                 <WhisperSetup
+                  model={draft.transcription.model}
+                  modelDownloaded={!!draft.transcription.modelDownloaded[draft.transcription.model]}
                   gpuUnlocked={gpuUnlocked}
                   useGpu={draft.transcription.useGpu ?? false}
                   onToggleGpu={(v) => updateTranscription({ useGpu: v })}
@@ -1467,6 +1493,9 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
             {
               id: 'language',
               label: '言語',
+              description: isHaasModel(draft.transcription.model) && draft.transcription.language === 'en'
+                ? 'Haas-ja は日本語専用のため、「英語」を選んでいても日本語として認識します'
+                : undefined,
               keywords: ['言語', '日本語', '英語'],
               render: () => (
                 <Segmented
@@ -1508,7 +1537,7 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
             {
               id: 'transcriptionPrompt',
               label: '用語ヒント',
-              description: '社名・人名・専門用語を読点区切りで書くと、whisper（確定版）の固有名詞の認識精度が上がります。※ ライブ文字起こし（Vosk）にはこのヒントは効きません。下の「単語登録」をお使いください',
+              description: '社名・人名・専門用語を読点区切りで書くと、whisper（確定版）の固有名詞の認識精度が上がります。※ Haas-ja とライブ文字起こし（Vosk）にはこのヒントは効きません。下の「単語登録」をお使いください',
               keywords: ['用語ヒント', 'プロンプト', '固有名詞'],
               full: true,
               controlId: 'taPrompt',
@@ -1526,7 +1555,7 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
             {
               id: 'termReplacements',
               label: '単語登録（置換辞書）',
-              description: '認識結果の誤変換を「誤り → 正しい語」で自動置換します。ライブ（Vosk）にも whisper の確定版にも適用されます。ライブで専門用語が別の語に誤認識されるときは、その誤認識語を左に、正しい語を右に登録してください（例: 「コールスタック → CallStack」）',
+              description: '認識結果の誤変換を「誤り → 正しい語」で自動置換します。ライブ（Vosk）にも録音後の確定版（whisper・Haas-ja）にも適用されます。ライブで専門用語が別の語に誤認識されるときは、その誤認識語を左に、正しい語を右に登録してください（例: 「コールスタック → CallStack」）',
               keywords: ['単語登録', '置換辞書', '誤変換'],
               full: true,
               render: () => (
@@ -1543,9 +1572,11 @@ export function SettingsPage({ settings, onSave }: { settings: Settings; onSave:
           rows: [
             {
               id: 'whisperModel',
-              label: 'whisper モデル',
-              description: '精度と速度のバランスをモデルごとに選べます',
-              keywords: ['モデル', 'whisper', 'ダウンロード', '精度'],
+              label: '文字起こしモデル',
+              description: isHaasModel(draft.transcription.model)
+                ? 'Haas-ja は日本語専用で、whisper.cpp は不要です。用語ヒントと GPU は効きません（単語登録は効きます）'
+                : '精度と速度のバランスをモデルごとに選べます',
+              keywords: ['モデル', 'whisper', 'haas', 'ダウンロード', '精度'],
               full: true,
               render: () => (
                 <ModelManager

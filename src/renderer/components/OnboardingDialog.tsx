@@ -110,6 +110,9 @@ export function OnboardingDialog({ settings, onFinish }: Props) {
         <li>認識モデル（small 約 466MB を推奨）</li>
       </ol>
       <p className="text-xs text-ink-mute">
+        日本語だけでよければ、whisper.cpp が不要な Haas-ja v1.5 モデル（約 345MB）も選べます。
+      </p>
+      <p className="text-xs text-ink-mute">
         「設定を開く」を押すと、文字起こしセクションからすぐにセットアップできます。
         使わない場合はこのままスキップして構いません。
       </p>

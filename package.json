@@ -56,7 +56,8 @@
       "dist",
       "dist-electron",
       "electron/**",
-      "resources/**"
+      "resources/**",
+      "!resources/haas/**"
     ],
     "asarUnpack": [
       "node_modules/ffmpeg-static/**",
@@ -69,6 +70,10 @@
         "filter": [
           "**/*"
         ]
+      },
+      {
+        "from": "resources/haas",
+        "to": "haas"
       }
     ],
     "win": {

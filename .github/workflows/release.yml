@@ -49,6 +49,19 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Haas-ja の文字起こしエンジン。ビルド手順（固定コミットを含む）が同じならキャッシュを使う
+      - name: Restore haas-gguf
+        id: haas-cache
+        uses: actions/cache@v4
+        with:
+          path: resources/haas/haas-gguf.exe
+          key: haas-gguf-win-x64-${{ hashFiles('scripts/build-haas.ps1') }}
+
+      - name: Build haas-gguf
+        if: steps.haas-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/build-haas.ps1
+
       - name: Build Windows ZIP
         run: npm run dist:win
         env:
@@ -66,6 +79,23 @@ jobs:
           }
           echo "zip_path=$($zip.FullName)" >> $env:GITHUB_OUTPUT
           echo "zip_name=$($zip.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Verify ZIP contents
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($env:ZIP_PATH)
+          try {
+            $names = $archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
+          } finally {
+            $archive.Dispose()
+          }
+          if ($names -notcontains 'resources/haas/haas-gguf.exe') {
+            Write-Error "resources/haas/haas-gguf.exe is missing from the ZIP."
+            exit 1
+          }
+        env:
+          ZIP_PATH: ${{ steps.locate.outputs.zip_path }}
 
       # リリース本文は「## 変更点」「## ダウンロード」と README への案内だけにする。
       # インストール方法や主な機能など版をまたいで変わらない説明は README に書く。

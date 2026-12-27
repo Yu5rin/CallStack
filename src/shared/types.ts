@@ -99,7 +99,7 @@ export interface ShortcutSettings {
   assignTag4: string;
 }
 
-export type WhisperModel = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-turbo' | 'kotoba-v2';
+export type WhisperModel = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-turbo' | 'kotoba-v2' | 'haas-ja-v1.5';
 
 export type ThemePref = 'system' | 'light' | 'dark' | 'black';
 
@@ -475,10 +475,16 @@ export const WHISPER_MODELS: Array<{ id: WhisperModel; sizeMb: number; label: st
   { id: 'tiny',   sizeMb: 75,   label: 'tiny (約 75MB, 速度優先)' },
   { id: 'base',   sizeMb: 142,  label: 'base (約 142MB)' },
   { id: 'small',  sizeMb: 466,  label: 'small (約 466MB, バランス・推奨)' },
+  { id: 'haas-ja-v1.5', sizeMb: 345, label: 'Haas-ja v1.5（約 345MB, 日本語専用・高速・高精度）' },
   { id: 'kotoba-v2', sizeMb: 1500, label: 'Kotoba-Whisper v2.0 (約 1.5GB, 日本語特化・高速・推奨)' },
   { id: 'medium', sizeMb: 1500, label: 'medium (約 1.5GB, 高精度)' },
   { id: 'large-v3-turbo', sizeMb: 1620, label: 'large-v3-turbo (約 1.6GB, 最高精度・medium より高速。会議向け)' },
 ];
+
+/** whisper.cpp ではなく haas-gguf で認識するモデルか */
+export function isHaasModel(model: WhisperModel): boolean {
+  return model === 'haas-ja-v1.5';
+}
 
 /** アプリ情報（設定画面の「バージョン情報」「データとバックアップ」用） */
 export interface AppInfo {

@@ -8,6 +8,11 @@ import { getDirs } from './paths';
 import { convertMp3ToWav16k } from './ffmpeg';
 import { getModelPath, isModelDownloaded } from './whisperModels';
 import { getUserWhisperDir } from './whisperBinary';
+import { isHaasModel } from '../shared/types';
+import { HAAS_MISSING_MESSAGE, resolveHaasBin, transcribeWithHaas } from './haas';
+import { TranscriptionCancelledError } from './transcriptionErrors';
+
+export { TranscriptionCancelledError };
 
 export interface TranscribeOptions {
   audioPath: string;          // absolute path to mp3
@@ -26,16 +31,13 @@ export class WhisperMissingError extends Error {
   }
 }
 
-export class TranscriptionCancelledError extends Error {
-  constructor() {
-    super('文字起こしをキャンセルしました');
-    this.name = 'TranscriptionCancelledError';
-  }
-}
-
 export async function checkSetup(model: WhisperModel, useGpu = false): Promise<{ ok: true } | { ok: false; error: string }> {
   if (!(await isModelDownloaded(model))) {
     return { ok: false, error: `モデル '${model}' が未ダウンロードです。設定画面からダウンロードしてください。` };
+  }
+  // Haas-ja は同梱の haas-gguf を使う（whisper.cpp は不要）
+  if (isHaasModel(model)) {
+    return (await resolveHaasBin()) ? { ok: true } : { ok: false, error: HAAS_MISSING_MESSAGE };
   }
   try {
     await resolveWhisperBin(useGpu);
@@ -91,6 +93,10 @@ export async function transcribe(
 ): Promise<CallTranscript> {
   if (!(await isModelDownloaded(opts.model))) {
     throw new Error(`モデル '${opts.model}' が未ダウンロードです。設定画面からダウンロードしてください。`);
+  }
+  // Haas-ja は日本語専用。言語・用語ヒント・GPU の指定は使わない
+  if (isHaasModel(opts.model)) {
+    return transcribeWithHaas(opts, onProgress, cancelToken);
   }
   const bin = await resolveWhisperBin(opts.useGpu);
   const modelPath = getModelPath(opts.model);

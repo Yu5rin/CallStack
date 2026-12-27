@@ -1,0 +1,89 @@
+name: Check haas-gguf
+
+# Haas-ja の文字起こしエンジンが Windows でビルドでき、日本語を含むパスのモデルで
+# 動くことを確かめる。何も公開しない。
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'scripts/build-haas.ps1'
+      - '.github/workflows/check-haas.yml'
+      - 'src/main/haas*.ts'
+      - 'src/main/speechSplit.ts'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # テストは TypeScript を直接実行するので Node.js 22 が要る
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Build haas-gguf
+        shell: pwsh
+        run: ./scripts/build-haas.ps1
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $exe = (Resolve-Path 'resources/haas/haas-gguf.exe').Path
+
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help failed: $LASTEXITCODE" }
+
+          $models = 'C:\追加\data\models'
+          New-Item -ItemType Directory -Force -Path $models | Out-Null
+          $model = Join-Path $models 'haas-ja-v1.5-q4_k.gguf'
+          $url = 'https://huggingface.co/third-intelligence/Haas-ja-v1.5-GGUF/resolve/eee41edbda83f73f995d07d05a6e4444dbb32255/haas-ja-v1.5-q4_k.gguf'
+          curl.exe --fail --location --retry 3 --output $model $url
+          if ($LASTEXITCODE -ne 0) { throw "download failed: $LASTEXITCODE" }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $model).Hash.ToLowerInvariant()
+          if ($sha -ne 'fe234ae245c963b980c11db1a4f77bac202442d73224baa2846b5e2748f1a820') {
+            throw "SHA256 mismatch: $sha"
+          }
+
+          # 言葉を含まない短い音（トーンと雑音）を2つ作る
+          $work = 'C:\追加\作業'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $env:WORK_DIR = $work
+          @'
+          import { writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { encodeWav16kMono } from './src/main/haasUtil.ts';
+          const make = (f) => Int16Array.from({ length: 32000 }, (_, i) => f(i));
+          writeFileSync(join(process.env.WORK_DIR, '0001.wav'), encodeWav16kMono(make((i) => Math.round(3000 * Math.sin(i / 6)))));
+          writeFileSync(join(process.env.WORK_DIR, '0002.wav'), encodeWav16kMono(make(() => Math.round((Math.random() - 0.5) * 2000))));
+          '@ | node --experimental-strip-types --input-type=module -
+          if ($LASTEXITCODE -ne 0) { throw "wav generation failed: $LASTEXITCODE" }
+
+          Push-Location -LiteralPath $work
+          try {
+            $out = @(& $exe -m $model --backend cpu -t 4 -f 0001.wav -f 0002.wav)
+            $code = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+          $out | Write-Host
+          if ($code -ne 0) { throw "transcription failed: $code" }
+          if ($out.Count -ne 2 -or $out[0] -notmatch "^0001\.wav`t" -or $out[1] -notmatch "^0002\.wav`t") {
+            throw "unexpected output ($($out.Count) lines)"
+          }
+
+      - name: Run unit tests
+        run: |
+          npm ci --ignore-scripts
+          npm test

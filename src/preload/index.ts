@@ -190,8 +190,8 @@ const api = {
       ipcRenderer.invoke('transcription:start', callId, model),
     cancel: (callId: string): Promise<boolean> =>
       ipcRenderer.invoke('transcription:cancel', callId),
-    checkSetup: (): Promise<{ ok: true } | { ok: false; error: string }> =>
-      ipcRenderer.invoke('transcription:check-setup'),
+    checkSetup: (model?: WhisperModel): Promise<{ ok: true } | { ok: false; error: string }> =>
+      ipcRenderer.invoke('transcription:check-setup', model),
     downloadModel: (model: WhisperModel): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('transcription:download-model', model),
     modelStatus: (model: WhisperModel): Promise<{ downloaded: boolean; path: string }> =>
