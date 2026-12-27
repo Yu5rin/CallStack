@@ -228,3 +228,23 @@ test('旧版の引数: 済んだ目印・そろっている途中の目印は消
   assert.equal(await createLegacyApplier(broken.args, broken.deps).run(), 1);
   assert.equal(broken.exe(), 'exe 1.0.0');
 });
+
+test('旧版の引数: 一覧が無くても、目印の退避に戻すものが無ければ進め、残っていれば止める', async (t) => {
+  const name = '.callstack-old-20260101T000000-0123abcd';
+  const cases: Array<[(dir: string) => string, Record<string, string>, boolean]> = [
+    [(d) => path.join(d, name), {}, true], // 退避フォルダーが無い
+    [(d) => path.join(d, name), { [`${name}/更新が途中で止まったときは.txt`]: 'x' }, true],
+    [(d) => path.join(d, name), { [`${name}/same.txt`]: 'same' }, false],
+    [(d) => path.join(d, '.callstack-old-手作り'), {}, false], // この方式の名前でない
+    [(d) => path.join(d, 'sub', name), {}, false], // 直下でない
+  ];
+  for (const [backupDir, files, ok] of cases) {
+    const s = await legacy(t, true);
+    write(s.installDir, files);
+    write(s.installDir, {
+      'callstack-update.inprogress.json': JSON.stringify({ from: '', to: '1.1.0', backupDir: backupDir(s.installDir) }),
+    });
+    assert.equal(await createLegacyApplier(s.args, s.deps).run(), ok ? 0 : 1);
+    assert.equal(s.exe(), ok ? 'exe 1.1.0' : 'exe 1.0.0');
+  }
+});

@@ -39,6 +39,20 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [dialog, setDialog] = useState<Dialog>(null);
   const [progress, setProgress] = useState<{ received: number; total: number | null } | null>(null);
   const checking = useRef(false);
+  /** 「今すぐ更新」などを押してから終わるまで。二度押しで install が重ならないようにする */
+  const running = useRef(false);
+  const [pending, setPending] = useState(false);
+  const once = async (op: () => Promise<void>) => {
+    if (running.current) return;
+    running.current = true;
+    setPending(true);
+    try {
+      await op();
+    } finally {
+      running.current = false;
+      setPending(false);
+    }
+  };
 
   const showNotices = useCallback(() => {
     void window.api.update.notices().then((list) => {
@@ -109,11 +123,12 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateNow = () => {
+    if (running.current) return;
     if (hasUnsaved()) {
       // 尋ねている間に自動保存が働くと、「保存しない」を選べなくなる
       suspendAutosave();
       setDialog({ kind: 'unsaved' });
-    } else void install(false);
+    } else void once(() => install(false));
   };
 
   const saveAndUpdate = async () => {
@@ -140,6 +155,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   );
   const close = () => setDialog(null);
   const cancelUnsaved = () => {
+    if (running.current) return;
     resumeAutosave();
     setDialog(null);
   };
@@ -179,12 +195,12 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       )}
 
       {dialog?.kind === 'unsaved' && (
-        <UpdateModal key="unsaved" title="保存していない変更があります" onClose={cancelUnsaved}>
+        <UpdateModal key="unsaved" title="保存していない変更があります" onClose={pending ? undefined : cancelUnsaved}>
           <p className="text-sm text-ink">更新すると CallStack が再起動します。変更を保存しますか？</p>
           <div className="mt-5 flex flex-wrap justify-end gap-2">
-            <button onClick={() => void saveAndUpdate()} className={primaryButton}>保存して更新</button>
-            <button onClick={() => void install(true)} className={secondaryButton}>保存しない</button>
-            <button onClick={cancelUnsaved} className={secondaryButton}>キャンセル</button>
+            <button onClick={() => void once(saveAndUpdate)} disabled={pending} className={`${primaryButton} disabled:opacity-50`}>保存して更新</button>
+            <button onClick={() => void once(() => install(true))} disabled={pending} className={`${secondaryButton} disabled:opacity-50`}>保存しない</button>
+            <button onClick={cancelUnsaved} disabled={pending} className={`${secondaryButton} disabled:opacity-50`}>キャンセル</button>
           </div>
         </UpdateModal>
       )}

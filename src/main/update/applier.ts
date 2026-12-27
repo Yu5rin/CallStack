@@ -193,7 +193,7 @@ async function inspect(t: Target, deps: ApplierDeps): Promise<{ oldList: FileLis
   if (t.legacy) {
     // 旧版（2.13.0）は目印の後始末をしないので、ここで済んでいるものは消す（自動更新が失敗し続けないように）
     await resolveMarker({
-      fs: deps.fs, installDir: t.installDir, exeName: deps.exeName, log: deps.log,
+      fs: deps.fs, installDir: t.installDir, exeName: deps.exeName, log: deps.log, allowEmptyBackup: true,
       versionOk: (version, from, to) => version === from || version === to || version === t.to,
     });
   }

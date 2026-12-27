@@ -20,7 +20,8 @@ export const BACKUP_README_NAME = '更新が途中で止まったときは.txt';
 const BACKUP_README = [
   '更新の入れ替えが途中で止まった場合は、次のどちらかで直してください。CallStack を終了してから行います。',
   '',
-  '  1. このフォルダーの中身（この説明を除く）を、1つ上のフォルダーの同じ場所へ戻す',
+  '  1. このフォルダーの中身（この説明を除く）を、1つ上のフォルダーの同じ場所へ戻し、',
+  '     そのあと 1つ上のフォルダーの callstack-update.inprogress.json を消す',
   '  2. 新しい版の ZIP を、1つ上のフォルダーへ上書きで展開する（data フォルダーは消さない・上書きしない）',
   '',
   '記録・録音・設定は data フォルダーにあり、更新では動かしません。',
@@ -118,7 +119,8 @@ async function writeGuide(o: SwapOptions, backupDir: string): Promise<void> {
   const text = [
     'CallStack の更新の入れ替えが途中で止まった場合は、次のどちらかで直してください。CallStack を終了してから行います。',
     '',
-    `  1. フォルダー「${path.basename(backupDir)}」の中身（説明の txt を除く）を、このフォルダーの同じ場所へ戻す`,
+    `  1. フォルダー「${path.basename(backupDir)}」の中身（説明の txt を除く）を、このフォルダーの同じ場所へ戻し、`,
+    `     そのあと ${IN_PROGRESS_MARKER_NAME} を消す`,
     '  2. 新しい版の ZIP を、このフォルダーへ上書きで展開する（data フォルダーは消さない・上書きしない）',
     '',
     '直ったら、このファイルは消してかまいません。記録・録音・設定は data フォルダーにあり、更新では動かしません。',
