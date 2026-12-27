@@ -48,11 +48,11 @@ $vcpkgRoot = Join-Path $work 'vcpkg'
 $triplets = Join-Path $work 'triplets'
 New-Item -ItemType Directory -Force -Path $src, $vcpkgRoot, $triplets, $outDir | Out-Null
 
-# llama.cpp へのパッチは CMake が git archive と git apply で当てる。改行が CRLF に
-# 変換されると当たらないことがあるので、この中で動く git すべてで変換を切る
+# llama.cpp へのパッチは CMake が git archive と git apply で当てる。Windows の CMake は
+# パッチを CRLF で書き出すので、展開するソースも CRLF にそろえる（切ると1つも当たらない）
 $env:GIT_CONFIG_COUNT = '2'
 $env:GIT_CONFIG_KEY_0 = 'core.autocrlf'
-$env:GIT_CONFIG_VALUE_0 = 'false'
+$env:GIT_CONFIG_VALUE_0 = 'true'
 $env:GIT_CONFIG_KEY_1 = 'core.longpaths'
 $env:GIT_CONFIG_VALUE_1 = 'true'
 
