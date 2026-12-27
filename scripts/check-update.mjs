@@ -8,14 +8,15 @@ import os from 'node:os';
 import path from 'node:path';
 
 const [oldZip, curDir, nextDir] = process.argv.slice(2).map((p) => path.resolve(p));
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-更新-'));
+// 短い名前（RUNNER~1）のままだと、動いているプロセスの場所と突き合わせられない
+const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'cs-更新-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const latest = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'latest.json'), 'utf-8'));
 const cur = latest(curDir);
 const next = latest(nextDir);
 const unzip = (zip, dest) => {
   fs.mkdirSync(dest, { recursive: true });
-  execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xf', zip, '-C', dest]);
+  execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xf', zip], { cwd: dest }); // tar.exe は引数の日本語を扱えない
 };
 const until = async (what, ms, f) => {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(300)) if (await f()) return;
